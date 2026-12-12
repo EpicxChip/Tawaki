@@ -22,6 +22,8 @@ var _last_date := ""
 var _name := ""
 var _online := false
 var _peer_avatar: Texture2D = null
+var _peer_color := Style.ACCENT
+var _self_color := Style.ACCENT
 var _self_avatar: Texture2D = null
 var _peer_avatars: Array[Avatar] = []
 var _self_avatars: Array[Avatar] = []
@@ -89,6 +91,7 @@ func show_conversation(display_name: String, messages: Array, online: bool, tint
 	_last_author = ""
 	_last_date = ""
 	_peer_avatar = avatar_tex
+	_peer_color = tint
 	_peer_avatars.clear()
 	_self_avatars.clear()
 
@@ -96,6 +99,7 @@ func show_conversation(display_name: String, messages: Array, online: bool, tint
 	_avatar.tint = tint
 	_avatar.texture = avatar_tex
 	_title.text = display_name
+	_title.add_theme_color_override("font_color", tint)
 	_input.placeholder_text = "Message @%s" % display_name
 	_set_online(online)
 
@@ -113,14 +117,17 @@ func show_conversation(display_name: String, messages: Array, online: bool, tint
 	_scroll_to_bottom()
 
 
-func update_header(display_name: String, online: bool, avatar_tex: Texture2D = null) -> void:
+func update_header(display_name: String, online: bool, avatar_tex: Texture2D = null, color := Color.TRANSPARENT) -> void:
 	if _name == "":
 		return
 	_name = display_name
 	_peer_avatar = avatar_tex
+	if color.a > 0.0:
+		_peer_color = color
 	_avatar.display_name = display_name
-	_avatar.tint = Avatar.color_for(display_name)
+	_avatar.tint = _peer_color
 	_avatar.texture = avatar_tex
+	_title.add_theme_color_override("font_color", _peer_color)
 	for av in _peer_avatars:
 		if is_instance_valid(av):
 			av.texture = avatar_tex
@@ -132,6 +139,11 @@ func update_header(display_name: String, online: bool, avatar_tex: Texture2D = n
 func add_message(msg: Dictionary) -> void:
 	_append(msg)
 	_scroll_to_bottom()
+
+
+## The color of your own name, on your screen.
+func set_self_color(color: Color) -> void:
+	_self_color = color
 
 
 func set_self_avatar(tex: Texture2D) -> void:
@@ -338,7 +350,7 @@ func _add_intro(display_name: String, tint: Color, avatar_tex: Texture2D = null)
 	_peer_avatars.append(av)
 	_list.add_child(Style.vspace(2))
 
-	var title := Style.label(display_name, 28, Style.TEXT_BRIGHT, true, true)
+	var title := Style.label(display_name, 28, tint, true, true)
 	_list.add_child(title)
 	var sub := Style.label(
 		"This is the beginning of your direct message history with %s." % display_name,
@@ -397,7 +409,7 @@ func _message_row(msg: Dictionary, grouped: bool) -> Control:
 	if not grouped:
 		var av := Avatar.new()
 		av.display_name = author
-		av.tint = Style.ACCENT if is_self else Avatar.color_for(author)
+		av.tint = _self_color if is_self else _peer_color
 		av.texture = _self_avatar if is_self else _peer_avatar
 		av.position = Vector2.ZERO
 		av.size = Vector2(40, 40)
@@ -416,7 +428,7 @@ func _message_row(msg: Dictionary, grouped: bool) -> Control:
 	if not grouped:
 		var head := HBoxContainer.new()
 		head.add_theme_constant_override("separation", 8)
-		var name_color: Color = Style.ACCENT if is_self else Avatar.color_for(author)
+		var name_color: Color = _self_color if is_self else _peer_color
 		var name_label := Style.label(author, 15, name_color, true)
 		name_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		head.add_child(name_label)

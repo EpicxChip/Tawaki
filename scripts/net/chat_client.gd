@@ -28,6 +28,8 @@ var last_ip := ""
 var user_id := ""
 var my_avatar_tex: Texture2D = null
 var my_avatar_png := PackedByteArray()
+## The color of your name, on your screen and on the other person's screen.
+var my_color := Color("#5865f2")
 var _pending_ip := ""
 var _connect_timer: Timer
 var history := ChatHistory.new()
@@ -164,11 +166,13 @@ func local_addresses() -> Array[String]:
 
 
 @rpc("any_peer", "call_remote", "reliable")
-func _rpc_hello(peer_name: String, peer_uid: String, peer_avatar: PackedByteArray) -> void:
+func _rpc_hello(peer_name: String, peer_uid: String, peer_avatar: PackedByteArray, peer_color: Color) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	var c := _ensure_contact(id, peer_name)
 	c["name"] = peer_name if peer_name.strip_edges() != "" else String(c["name"])
 	c["online"] = true
+	if peer_color.a > 0.0:
+		c["color"] = peer_color
 	if peer_uid != "":
 		c["uid"] = peer_uid
 	if not peer_avatar.is_empty():
@@ -221,7 +225,7 @@ func _on_peer_connected(id: int) -> void:
 			active_id = 0
 	var c := _ensure_contact(id, "Guest", _peer_ip(id))
 	c["online"] = true
-	_rpc_hello.rpc_id(id, display_name, user_id, my_avatar_png)
+	_rpc_hello.rpc_id(id, display_name, user_id, my_avatar_png, my_color)
 	contacts_changed.emit()
 
 
@@ -240,7 +244,7 @@ func _on_connected_to_server() -> void:
 	_save_settings()
 	var c := _ensure_contact(HOST_ID, "Host", last_ip)
 	c["online"] = true
-	_rpc_hello.rpc_id(HOST_ID, display_name, user_id, my_avatar_png)
+	_rpc_hello.rpc_id(HOST_ID, display_name, user_id, my_avatar_png, my_color)
 	status_changed.emit()
 	contacts_changed.emit()
 	connected_ok.emit()
@@ -284,8 +288,10 @@ func _add_system(id: int, text: String) -> void:
 
 func _ensure_contact(id: int, fallback_name := "", ip := "") -> Dictionary:
 	if not contacts.has(id):
+		var person := fallback_name if fallback_name != "" else "Peer %d" % id
 		contacts[id] = {
-			"name": fallback_name if fallback_name != "" else "Peer %d" % id,
+			"name": person,
+			"color": Avatar.color_for(person),
 			"ip": ip,
 			"uid": "",
 			"history_key": "",
@@ -402,7 +408,16 @@ func set_display_name(value: String) -> void:
 	display_name = clean
 	_save_settings()
 	if mode != Mode.OFFLINE and multiplayer.multiplayer_peer != null:
-		_rpc_hello.rpc(display_name, user_id, my_avatar_png)
+		_rpc_hello.rpc(display_name, user_id, my_avatar_png, my_color)
+
+
+func set_color(value: Color) -> void:
+	if value == my_color:
+		return
+	my_color = value
+	_save_settings()
+	if mode != Mode.OFFLINE and multiplayer.multiplayer_peer != null:
+		_rpc_hello.rpc(display_name, user_id, my_avatar_png, my_color)
 
 
 func _stamp() -> String:
@@ -431,6 +446,9 @@ func _load_settings() -> void:
 	last_ip = String(cfg.get_value("chat", "last_ip", ""))
 	port = int(cfg.get_value("chat", "port", DEFAULT_PORT))
 	user_id = String(cfg.get_value("chat", "user_id", ""))
+	var stored := String(cfg.get_value("chat", "color", ""))
+	if stored != "":
+		my_color = Color.from_string(stored, my_color)
 
 
 func _save_settings() -> void:
@@ -439,6 +457,7 @@ func _save_settings() -> void:
 	cfg.set_value("chat", "last_ip", last_ip)
 	cfg.set_value("chat", "port", port)
 	cfg.set_value("chat", "user_id", user_id)
+	cfg.set_value("chat", "color", "#" + my_color.to_html(false))
 	cfg.save(SETTINGS_PATH)
 
 

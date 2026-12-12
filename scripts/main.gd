@@ -52,9 +52,10 @@ func _ready() -> void:
 
 	_build()
 	_connect_signals()
-	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex)
+	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	_sidebar.show_contacts(client.contacts, 0)
 	_chat.set_self_avatar(client.my_avatar_tex)
+	_chat.set_self_color(client.my_color)
 	_chat.show_empty()
 	_start_listening()
 
@@ -188,7 +189,7 @@ func _on_host_requested(port: int) -> void:
 	_dialog.set_status("Listening on UDP port %d. Other apps on your network can find you." % port)
 	_dialog.set_online(true)
 	_dialog.set_local_addresses(_address_text())
-	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex)
+	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 
 
 func _on_join_requested(ip: String, port: int) -> void:
@@ -210,7 +211,7 @@ func _on_disconnect() -> void:
 		is_error = true
 	_dialog.set_status(message, is_error)
 	_sidebar.set_empty_text("")
-	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex)
+	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	_sidebar.show_contacts(client.contacts, client.active_id)
 
 
@@ -278,25 +279,27 @@ func _on_install_failed(message: String) -> void:
 
 
 func _open_customize_dialog() -> void:
-	_customize.open(client.display_name, client.my_avatar_tex)
+	_customize.open(client.display_name, client.my_avatar_tex, client.my_color)
 
 
-func _on_profile_saved(person: String, image: Image) -> void:
+func _on_profile_saved(person: String, image: Image, color: Color) -> void:
 	if image != null:
 		var err := client.set_avatar(image)
 		if err != "":
-			_customize.open(person, client.my_avatar_tex)
+			_customize.open(person, client.my_avatar_tex, client.my_color)
 			_customize.show_error(err)
 			return
 	client.set_display_name(person)
+	client.set_color(color)
+	_chat.set_self_color(color)
 	_lan.set_identity(client.display_name)
-	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex)
+	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	_sidebar.show_contacts(client.contacts, client.active_id)
 	_chat.set_self_avatar(client.my_avatar_tex)
 
 
 func _on_avatar_changed() -> void:
-	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex)
+	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	_chat.set_self_avatar(client.my_avatar_tex)
 
 
@@ -334,7 +337,7 @@ func _on_error(text: String) -> void:
 
 
 func _on_status_changed() -> void:
-	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex)
+	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	if client.mode == ChatClient.Mode.HOSTING:
 		if not _lan.is_hosting():
 			_lan.start_hosting(client.port)
@@ -350,7 +353,7 @@ func _on_contacts_changed() -> void:
 	_sidebar.show_contacts(client.contacts, client.active_id)
 	if client.active_id != 0 and client.contacts.has(client.active_id):
 		var c: Dictionary = client.contacts[client.active_id]
-		_chat.update_header(String(c["name"]), bool(c["online"]), c.get("avatar_tex"))
+		_chat.update_header(String(c["name"]), bool(c["online"]), c.get("avatar_tex"), c.get("color", Color.TRANSPARENT))
 	else:
 		_chat.show_empty()
 
@@ -365,7 +368,8 @@ func _open_contact(id: int) -> void:
 		return
 	var c: Dictionary = client.contacts[id]
 	client.set_active(id)
-	_chat.show_conversation(String(c["name"]), c["messages"], bool(c["online"]), Avatar.color_for(String(c["name"])), c.get("avatar_tex"))
+	var tint: Color = c.get("color", Avatar.color_for(String(c["name"])))
+	_chat.show_conversation(String(c["name"]), c["messages"], bool(c["online"]), tint, c.get("avatar_tex"))
 	_sidebar.show_contacts(client.contacts, id)
 
 

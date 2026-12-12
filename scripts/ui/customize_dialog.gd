@@ -3,7 +3,7 @@ extends Control
 
 ## Your name and your profile picture, in one place.
 
-signal saved(person: String, image: Image)
+signal saved(person: String, image: Image, color: Color)
 
 const DEFAULTS := [
 	"res://assets/avatars/cat.png",
@@ -18,6 +18,9 @@ var _preview: Avatar
 var _status: Label
 var _file: FileDialog
 var _pending: Image = null
+var _color := Color("#5865f2")
+var _selected := 0
+var _swatches: Array[Button] = []
 
 
 func _init() -> void:
@@ -62,6 +65,13 @@ func _init() -> void:
 	_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_name.text_submitted.connect(func(_text: String) -> void: _on_save())
 	v.add_child(_name)
+
+	v.add_child(_caption("Favorite color"))
+	var colors := HBoxContainer.new()
+	colors.add_theme_constant_override("separation", 8)
+	v.add_child(colors)
+	for i in Avatar.PALETTE.size():
+		colors.add_child(_swatch(i))
 
 	v.add_child(Style.hline())
 
@@ -127,11 +137,17 @@ func _init() -> void:
 	add_child(_file)
 
 
-func open(person: String, current: Texture2D = null) -> void:
+func open(person: String, current: Texture2D = null, color := Color.TRANSPARENT) -> void:
 	_name.text = person
 	_preview.texture = current
 	_pending = null
 	_status.text = ""
+	_color = color if color.a > 0.0 else Avatar.color_for(person)
+	_selected = maxi(Avatar.PALETTE.find(_color), 0)
+	_color = Avatar.PALETTE[_selected]
+	_preview.tint = _color
+	for i in _swatches.size():
+		_paint_swatch(i)
 	visible = true
 	_name.grab_focus()
 	_name.select_all()
@@ -149,6 +165,46 @@ func show_error(text: String) -> void:
 
 func _caption(text: String) -> Label:
 	return Style.label(text.to_upper(), 11, Style.MUTED, true)
+
+
+func _swatch(index: int) -> Button:
+	var b := Button.new()
+	b.custom_minimum_size = Vector2(30, 30)
+	b.focus_mode = Control.FOCUS_NONE
+	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	b.tooltip_text = "Name color #%s" % Avatar.PALETTE[index].to_html(false)
+	b.pressed.connect(func() -> void: _pick_color(index))
+	_swatches.append(b)
+	_paint_swatch(index)
+	return b
+
+
+func _paint_swatch(index: int) -> void:
+	if index < 0 or index >= _swatches.size():
+		return
+	var b := _swatches[index]
+	var c := Avatar.PALETTE[index]
+	var normal := Style.box(c, 15)
+	var hover := Style.box(c.lightened(0.15), 15)
+	if index == _selected:
+		normal.border_color = Color.WHITE
+		normal.set_border_width_all(2)
+		hover.border_color = Color.WHITE
+		hover.set_border_width_all(2)
+	b.add_theme_stylebox_override("normal", normal)
+	b.add_theme_stylebox_override("hover", hover)
+	b.add_theme_stylebox_override("pressed", hover)
+	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+
+
+func _pick_color(index: int) -> void:
+	var old := _selected
+	_selected = index
+	_color = Avatar.PALETTE[index]
+	_preview.tint = _color
+	_paint_swatch(old)
+	_paint_swatch(index)
+	_status.text = ""
 
 
 func _default_button(path: String) -> Control:
@@ -208,7 +264,7 @@ func _on_save() -> void:
 	_pending = null
 	visible = false
 	_file.hide()
-	saved.emit(person, image)
+	saved.emit(person, image, _color)
 
 
 func _on_dim_input(event: InputEvent) -> void:

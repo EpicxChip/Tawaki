@@ -71,10 +71,13 @@ func set_empty_text(text: String) -> void:
 	_empty_text = text if text != "" else "No chats yet.\nUse + on the left to join someone on your network."
 
 
-func set_identity(name: String, status: String, tex: Texture2D = null) -> void:
+func set_identity(name: String, status: String, tex: Texture2D = null, color := Color.TRANSPARENT) -> void:
 	_me_name.text = name
 	_me_status.text = status
 	_me_avatar.display_name = name
+	if color.a > 0.0:
+		_me_avatar.tint = color
+		_me_name.add_theme_color_override("font_color", color)
 	_me_avatar.status = "online" if status == "Online" or status == "Hosting" else "offline"
 	if tex != null:
 		_me_avatar.texture = tex
@@ -174,7 +177,8 @@ func _row(c: Dictionary, id: int, active: bool) -> Button:
 
 	var av := Avatar.new()
 	av.display_name = String(c.get("name", "?"))
-	av.tint = Avatar.color_for(av.display_name)
+	var tint: Color = c.get("color", Avatar.color_for(av.display_name))
+	av.tint = tint
 	av.status = "online" if online else "offline"
 	av.ring = Style.SIDEBAR
 	var tex = c.get("avatar_tex", null)
@@ -190,7 +194,7 @@ func _row(c: Dictionary, id: int, active: bool) -> Button:
 	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	h.add_child(v)
 
-	var name_label := Style.label(String(c.get("name", "?")), 15, Style.TEXT_BRIGHT if (active or unread > 0) else Style.TEXT)
+	var name_label := Style.label(String(c.get("name", "?")), 15, tint)
 	name_label.add_theme_font_override("font", Style.bold() if (active or unread > 0) else ThemeDB.fallback_font)
 	name_label.clip_text = true
 	name_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
