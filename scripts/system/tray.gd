@@ -14,8 +14,10 @@ import sys, traceback
 
 def main():
     cmd_path, icon_path, ready_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    info_path = sys.argv[5]
     from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
     from PySide6.QtGui import QAction, QIcon
+    from PySide6.QtCore import QTimer
 
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
@@ -36,6 +38,19 @@ def main():
     tray.setContextMenu(menu)
     tray.activated.connect(lambda reason: send("restore") if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
     tray.show()
+
+    def refresh():
+        try:
+            with open(info_path) as f:
+                tip = f.read().strip()
+            if tip:
+                tray.setToolTip(tip)
+        except Exception:
+            pass
+
+    timer = QTimer()
+    timer.timeout.connect(refresh)
+    timer.start(1000)
     with open(ready_path, "w") as f:
         f.write("ready")
     app.exec()
@@ -57,6 +72,7 @@ var _ready_path := ""
 var _icon_path := ""
 var _helper_path := ""
 var _log_path := ""
+var _info_path := ""
 var _tick := 0.0
 
 
@@ -68,16 +84,28 @@ func _ready() -> void:
 	_icon_path = _user_path("tray_icon.png")
 	_helper_path = _user_path("tray_helper.py")
 	_log_path = _user_path("tray.log")
+	_info_path = _user_path("tray_info")
 	_clean_files()
 	if not _write_files():
 		return
-	_pid = OS.create_process("python3", [_helper_path, _cmd_path, _icon_path, _ready_path, _log_path])
+	_pid = OS.create_process("python3", [_helper_path, _cmd_path, _icon_path, _ready_path, _log_path, _info_path])
 	if _pid <= 0:
 		_pid = -1
 
 
 func is_active() -> bool:
 	return _active
+
+
+## Change the text the tray shows when the mouse rests on the icon.
+func set_info(text: String) -> void:
+	if _info_path == "":
+		return
+	var f := FileAccess.open(_info_path, FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(text)
+	f.close()
 
 
 func _process(delta: float) -> void:
@@ -120,7 +148,7 @@ func _write_files() -> bool:
 
 
 func _clean_files() -> void:
-	for path in [_cmd_path, _ready_path]:
+	for path in [_cmd_path, _ready_path, _info_path]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(path)
 

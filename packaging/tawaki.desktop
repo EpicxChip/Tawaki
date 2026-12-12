@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tawaki
+Comment=Chat with one person on your network
+Exec=Tawaki
+Icon=tawaki
+Categories=Network;Chat;InstantMessaging;
+Terminal=false

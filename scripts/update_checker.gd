@@ -66,7 +66,7 @@ func install() -> void:
 	if OS.has_feature("editor"):
 		install_failed.emit("Run the app from its own file to update it.")
 		return
-	var exe := OS.get_executable_path()
+	var exe := _app_path()
 	if exe == "" or not FileAccess.file_exists(exe):
 		install_failed.emit("This copy of the app cannot update itself.")
 		return
@@ -124,7 +124,7 @@ func _finish_install(result: int, code: int) -> void:
 	if got < 1024 or (_size > 0 and got != _size):
 		install_failed.emit("The download is not complete. Try again.")
 		return
-	var script := _make_script(OS.get_executable_path())
+	var script := _make_script(_app_path())
 	if script == "":
 		install_failed.emit("This system cannot update the app by itself.")
 		return
@@ -187,13 +187,23 @@ func _platform_asset(data: Dictionary) -> Dictionary:
 		"Windows":
 			want = "chat-app-windows.exe"
 		"Linux":
-			want = "chat-app-linux.x86_64"
+			# Inside an AppImage the app file is the AppImage itself.
+			want = "Tawaki-linux-x86_64.AppImage" if OS.get_environment("APPIMAGE") != "" else "chat-app-linux.x86_64"
 	if want == "":
 		return {}
 	for item in data.get("assets", []):
 		if typeof(item) == TYPE_DICTIONARY and String(item.get("name", "")) == want:
 			return item
 	return {}
+
+
+## The file to replace. An AppImage runs from a read-only mount, so the real
+## file is the one in the APPIMAGE variable.
+func _app_path() -> String:
+	var image := OS.get_environment("APPIMAGE")
+	if image != "":
+		return image
+	return OS.get_executable_path()
 
 
 ## True when version "a" is later than version "b", such as "0.2.0" and "0.1.9".

@@ -10,6 +10,12 @@ signal error_reported(text: String)
 signal connected_ok
 signal peer_joined(contact_id: int)
 signal avatar_changed
+signal peer_typing(contact_id: int, typing: bool)
+## Text for the sidebar while the app looks for the other side again.
+signal auto_status(text: String)
+signal transfer_progress(contact_id: int, file_name: String, percent: int)
+## An old message changed: it was sent, or the other app received it.
+signal conversation_updated(contact_id: int)
 
 const DEFAULT_PORT := 7777
 const MAX_CLIENTS := 8
@@ -17,14 +23,38 @@ const HOST_ID := 1
 const SETTINGS_PATH := "user://settings.cfg"
 const AVATAR_PATH := "user://avatar.png"
 const AVATAR_SIZE := 128
+## A peer who stops typing is cleared after this long.
+const TYPING_HOLD_MS := 5000
+## Do not repeat "typing" faster than this.
+const TYPING_EVERY_MS := 1500
+## The largest picture or file the app sends.
+const MAX_FILE := 8 * 1024 * 1024
+## How much file data one network packet carries.
+const CHUNK := 8192
+## Pictures and files wait here for the chat window to show them.
+const MEDIA_DIR := "user://media"
+## Keep only this many pictures. The oldest go first.
+const MAX_MEDIA := 200
+
+## Wait between tries to reach the other app again.
+const AUTO_DELAY := 8.0
+## Give up after this many tries (about two minutes).
+const AUTO_TRIES := 15
+## How many ports to try when the first one is busy.
+const PORT_TRIES := 10
 
 enum Mode { OFFLINE, HOSTING, CONNECTING, CONNECTED }
 
 var display_name := ""
+## True when the app has no saved name yet.
+var first_run := false
 var mode := Mode.OFFLINE
 var port := DEFAULT_PORT
 var active_id := 0
 var last_ip := ""
+## Port of the app we join. Your own listen port is `port`.
+var last_port := DEFAULT_PORT
+var _join_port := DEFAULT_PORT
 var user_id := ""
 var my_avatar_tex: Texture2D = null
 var my_avatar_png := PackedByteArray()
@@ -32,6 +62,17 @@ var my_avatar_png := PackedByteArray()
 var my_color := Color("#5865f2")
 var _pending_ip := ""
 var _connect_timer: Timer
+var _told_typing := false
+var _typing_sent_at := 0
+var _auto_timer: Timer
+var _auto_ip := ""
+var _auto_left := 0
+## True while the app tries the last host again after a dropped link.
+var auto_active := false
+## id -> time in ms after which the peer is no longer typing.
+var _typing_until: Dictionary = {}
+## transfer id -> parts of a file that is still arriving.
+var _transfers: Dictionary = {}
 var history := ChatHistory.new()
 
 ## id -> {"name": String, "online": bool, "unread": int, "messages": Array}
@@ -46,6 +87,7 @@ func _ready() -> void:
 		user_id = Crypto.new().generate_random_bytes(16).hex_encode()
 		_save_settings()
 	_load_my_avatar()
+	_prune_media()
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
@@ -58,26 +100,39 @@ func _ready() -> void:
 	_connect_timer.timeout.connect(_on_connect_timeout)
 	add_child(_connect_timer)
 
+	_auto_timer = Timer.new()
+	_auto_timer.one_shot = true
+	_auto_timer.wait_time = AUTO_DELAY
+	_auto_timer.timeout.connect(_on_auto_tick)
+	add_child(_auto_timer)
+
 
 ## Waits for one peer on the port. The app calls this on start, so nobody
-## has to press a button first.
+## has to press a button first. If the port is busy, it tries the next ones.
 func start_host(p_port: int) -> String:
 	_close_peer()
-	var peer := ENetMultiplayerPeer.new()
-	var err := peer.create_server(p_port, MAX_CLIENTS)
-	if err != OK:
-		return "Could not listen on UDP port %d. Is the port already in use?" % p_port
-	multiplayer.multiplayer_peer = peer
-	mode = Mode.HOSTING
-	port = p_port
-	_save_settings()
-	status_changed.emit()
-	return ""
+	var last := ""
+	for offset in PORT_TRIES:
+		var try_port := p_port + offset
+		if try_port > 65535:
+			break
+		var peer := ENetMultiplayerPeer.new()
+		if peer.create_server(try_port, MAX_CLIENTS) != OK:
+			last = "Could not listen on UDP port %d. Is the port already in use?" % try_port
+			continue
+		multiplayer.multiplayer_peer = peer
+		mode = Mode.HOSTING
+		port = try_port
+		_save_settings()
+		status_changed.emit()
+		return ""
+	return last
 
 
-func join(address: String, p_port: int) -> String:
+func join(address: String, p_port: int, keep_contacts := false) -> String:
 	_close_peer()
-	_reset_contacts()
+	if not keep_contacts:
+		_reset_contacts()
 	var clean := address.strip_edges()
 	if clean == "":
 		return "Enter the host's IP address."
@@ -87,7 +142,7 @@ func join(address: String, p_port: int) -> String:
 		return "That address is not valid."
 	multiplayer.multiplayer_peer = peer
 	mode = Mode.CONNECTING
-	port = p_port
+	_join_port = p_port
 	_pending_ip = clean
 	_connect_timer.start()
 	status_changed.emit()
@@ -95,6 +150,7 @@ func join(address: String, p_port: int) -> String:
 
 
 func disconnect_all() -> void:
+	cancel_auto_reconnect()
 	_close_peer()
 	for id in contacts:
 		contacts[id]["online"] = false
@@ -102,20 +158,71 @@ func disconnect_all() -> void:
 	status_changed.emit()
 
 
+## Stop a running reconnect loop, for example when the user acts.
+func stop_auto() -> void:
+	cancel_auto_reconnect()
+
+
 func send(text: String) -> void:
 	text = text.strip_edges()
 	if text == "" or active_id == 0 or not contacts.has(active_id):
 		return
 	var c: Dictionary = contacts[active_id]
-	if not c["online"]:
-		return
 	var stamp := _stamp()
-	var msg := {"self": true, "author": display_name, "text": text, "time": stamp, "date": _today()}
+	var msg := {
+		"self": true,
+		"author": display_name,
+		"text": text,
+		"time": stamp,
+		"date": _today(),
+		"mid": _new_mid(),
+		"delivered": false,
+	}
 	c["messages"].append(msg)
 	history.record(String(c.get("history_key", "")), msg)
-	_rpc_message.rpc_id(active_id, text, stamp)
+	if not bool(c["online"]):
+		msg["pending"] = true
+		message_added.emit(active_id, msg)
+		contacts_changed.emit()
+		return
+	_send_text(active_id, msg)
+	_send_typing(false)
 	message_added.emit(active_id, msg)
 	contacts_changed.emit()
+
+
+## Send one saved message with the newest call the other app knows.
+func _send_text(id: int, msg: Dictionary) -> void:
+	var c: Dictionary = contacts[id]
+	if bool(c.get("v2", false)):
+		_rpc_message_v2.rpc_id(id, String(msg["mid"]), String(msg["text"]), String(msg["time"]))
+	else:
+		_rpc_message.rpc_id(id, String(msg["text"]), String(msg["time"]))
+
+
+## Send the messages that waited while the other person was away.
+func _flush_pending(id: int) -> void:
+	if not contacts.has(id):
+		return
+	var c: Dictionary = contacts[id]
+	if not bool(c.get("online", false)):
+		return
+	var sent := false
+	for msg in c["messages"]:
+		if not bool(msg.get("pending", false)):
+			continue
+		msg["pending"] = false
+		msg["delivered"] = false
+		msg["time"] = _stamp()
+		_send_text(id, msg)
+		sent = true
+	if sent:
+		history.set_messages(String(c.get("history_key", "")), c["messages"])
+		conversation_updated.emit(id)
+
+
+func _new_mid() -> String:
+	return "%s-%d" % [user_id.substr(0, 6), Time.get_ticks_usec()]
 
 
 func set_active(id: int) -> void:
@@ -165,10 +272,31 @@ func local_addresses() -> Array[String]:
 	return out
 
 
+## The 0.2.x hello. Kept so older builds keep working.
 @rpc("any_peer", "call_remote", "reliable")
 func _rpc_hello(peer_name: String, peer_uid: String, peer_avatar: PackedByteArray, peer_color: Color) -> void:
-	var id := multiplayer.get_remote_sender_id()
-	var c := _ensure_contact(id, peer_name)
+	_apply_hello(multiplayer.get_remote_sender_id(), {
+		"name": peer_name,
+		"uid": peer_uid,
+		"avatar": peer_avatar,
+		"color": peer_color,
+	})
+
+
+## One dictionary, so a new field never breaks an old build again.
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_hello_v2(info: Dictionary) -> void:
+	_apply_hello(multiplayer.get_remote_sender_id(), info)
+
+
+func _apply_hello(id: int, info: Dictionary) -> void:
+	var c := _ensure_contact(id, String(info.get("name", "")))
+	var peer_name := String(info.get("name", ""))
+	var peer_uid := String(info.get("uid", ""))
+	var peer_color := Color(info.get("color", Color.TRANSPARENT))
+	if int(info.get("v", 0)) >= 2:
+		c["v2"] = true
+	var peer_avatar := PackedByteArray(info.get("avatar", PackedByteArray()))
 	c["name"] = peer_name if peer_name.strip_edges() != "" else String(c["name"])
 	c["online"] = true
 	if peer_color.a > 0.0:
@@ -197,21 +325,286 @@ func _rpc_hello(peer_name: String, peer_uid: String, peer_avatar: PackedByteArra
 			_add_system(id, "You are connected.")
 			peer_joined.emit(id)
 	if mode != Mode.HOSTING:
-		history.touch_recent(last_ip, String(c["name"]), port, String(c["uid"]))
+		history.touch_recent(last_ip, String(c["name"]), last_port, String(c["uid"]))
 	contacts_changed.emit()
+	_flush_pending(id)
+
+
+## Send a picture or a file to the open chat. The other app gets the bytes
+## in pieces. Returns an error text, or "" when the transfer started.
+func send_file(path: String) -> String:
+	if active_id == 0 or not contacts.has(active_id):
+		return "Open a chat first."
+	var c: Dictionary = contacts[active_id]
+	if not bool(c["online"]):
+		return "The other person is not online."
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return "Could not read that file."
+	var size := f.get_length()
+	if size <= 0:
+		return "That file is empty."
+	if size > MAX_FILE:
+		return "That file is bigger than 8 MB."
+	var data := f.get_buffer(int(size))
+	f = null
+	var file_name := path.get_file()
+	var is_image := _is_image_name(file_name)
+	var tid := "%s-%d" % [user_id.substr(0, 8), Time.get_ticks_usec()]
+	var stamp := _stamp()
+	_rpc_file_start.rpc_id(active_id, tid, file_name, int(size), is_image, stamp)
+	var sent := 0
+	while sent < size:
+		var part := data.slice(sent, mini(sent + CHUNK, int(size)))
+		_rpc_file_chunk.rpc_id(active_id, tid, part)
+		sent += part.size()
+		transfer_progress.emit(active_id, file_name, int(100.0 * sent / float(size)))
+	_rpc_file_end.rpc_id(active_id, tid)
+	_send_typing(false)
+	var msg := {
+		"self": true,
+		"author": display_name,
+		"time": stamp,
+		"date": _today(),
+		"file_name": file_name,
+		"file_size": int(size),
+		"image": is_image,
+	}
+	if is_image:
+		var saved := _save_media(tid, data, file_name)
+		if saved != "":
+			msg["image_path"] = saved
+	else:
+		msg["file_data"] = data
+	c["messages"].append(msg)
+	history.record(String(c.get("history_key", "")), _history_copy(msg))
+	message_added.emit(active_id, msg)
+	contacts_changed.emit()
+	return ""
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_file_start(tid: String, file_name: String, size: int, is_image: bool, stamp: String) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if not contacts.has(id):
+		return
+	if size <= 0 or size > MAX_FILE or _transfers.size() >= 4:
+		return
+	_transfers[tid] = {
+		"id": id,
+		"name": file_name,
+		"size": size,
+		"image": is_image,
+		"stamp": stamp,
+		"data": PackedByteArray(),
+	}
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_file_chunk(tid: String, part: PackedByteArray) -> void:
+	if not _transfers.has(tid):
+		return
+	var t: Dictionary = _transfers[tid]
+	var data: PackedByteArray = t["data"]
+	if data.size() + part.size() > int(t["size"]):
+		_transfers.erase(tid)
+		return
+	data.append_array(part)
+	t["data"] = data
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_file_end(tid: String) -> void:
+	if not _transfers.has(tid):
+		return
+	var t: Dictionary = _transfers[tid]
+	_transfers.erase(tid)
+	var data: PackedByteArray = t["data"]
+	var id := int(t["id"])
+	var size := int(t["size"])
+	if data.size() != size or not contacts.has(id):
+		return
+	var c: Dictionary = contacts[id]
+	var is_image := bool(t["image"])
+	var msg := {
+		"self": false,
+		"author": String(c["name"]),
+		"time": String(t["stamp"]),
+		"date": _today(),
+		"file_name": String(t["name"]),
+		"file_size": size,
+		"image": is_image,
+	}
+	if is_image:
+		var saved := _save_media(tid, data, String(t["name"]))
+		if saved != "" and _is_picture(saved):
+			msg["image_path"] = saved
+		else:
+			msg["image"] = false
+			msg["file_data"] = data
+	else:
+		msg["file_data"] = data
+	c["messages"].append(msg)
+	history.record(String(c.get("history_key", "")), _history_copy(msg))
+	if id != active_id:
+		c["unread"] = int(c["unread"]) + 1
+	_apply_typing(id, false)
+	message_added.emit(id, msg)
+	contacts_changed.emit()
+
+
+func _is_image_name(file_name: String) -> bool:
+	return file_name.get_extension().to_lower() in ["png", "jpg", "jpeg", "webp"]
+
+
+func _is_picture(path: String) -> bool:
+	var img := Image.new()
+	return img.load(path) == OK
+
+
+## Copy a message for history without the file bytes.
+func _history_copy(msg: Dictionary) -> Dictionary:
+	var copy := msg.duplicate(true)
+	copy.erase("file_data")
+	return copy
+
+
+func _save_media(tid: String, data: PackedByteArray, file_name: String) -> String:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(MEDIA_DIR))
+	var ext := file_name.get_extension().to_lower()
+	if ext == "":
+		ext = "png"
+	var path := "%s/%s.%s" % [MEDIA_DIR, tid, ext]
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return ""
+	f.store_buffer(data)
+	f.close()
+	return path
+
+
+func _prune_media() -> void:
+	var dir := DirAccess.open(MEDIA_DIR)
+	if dir == null:
+		return
+	var names: Array[String] = []
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if not dir.current_is_dir():
+			names.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	if names.size() <= MAX_MEDIA:
+		return
+	names.sort_custom(func(a: String, b: String) -> bool:
+		return FileAccess.get_modified_time(MEDIA_DIR + "/" + a) < FileAccess.get_modified_time(MEDIA_DIR + "/" + b)
+	)
+	for i in names.size() - MAX_MEDIA:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(MEDIA_DIR + "/" + names[i]))
 
 
 @rpc("any_peer", "call_remote", "reliable")
 func _rpc_message(text: String, stamp: String) -> void:
+	_store_message(multiplayer.get_remote_sender_id(), "", text, stamp)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_message_v2(mid: String, text: String, stamp: String) -> void:
 	var id := multiplayer.get_remote_sender_id()
+	_store_message(id, mid, text, stamp)
+	_rpc_delivered.rpc_id(id, mid)
+
+
+func _store_message(id: int, mid: String, text: String, stamp: String) -> void:
 	var c := _ensure_contact(id)
 	var msg := {"self": false, "author": String(c["name"]), "text": text, "time": stamp, "date": _today()}
+	if mid != "":
+		msg["mid"] = mid
 	c["messages"].append(msg)
 	history.record(String(c.get("history_key", "")), msg)
 	if id != active_id:
 		c["unread"] = int(c["unread"]) + 1
+	_apply_typing(id, false)
 	message_added.emit(id, msg)
 	contacts_changed.emit()
+
+
+## The other app says it got one of your messages.
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_delivered(mid: String) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if mid == "" or not contacts.has(id):
+		return
+	var c: Dictionary = contacts[id]
+	var messages: Array = c["messages"]
+	for i in range(messages.size() - 1, -1, -1):
+		var msg: Dictionary = messages[i]
+		if String(msg.get("mid", "")) != mid or not bool(msg.get("self", false)):
+			continue
+		if bool(msg.get("delivered", false)):
+			return
+		msg["delivered"] = true
+		history.set_messages(String(c.get("history_key", "")), messages)
+		conversation_updated.emit(id)
+		return
+
+
+## Tell the other person that you type, or that you stopped.
+func send_typing(has_text: bool) -> void:
+	_send_typing(has_text)
+
+
+func _send_typing(has_text: bool) -> void:
+	if active_id == 0 or not contacts.has(active_id) or mode == Mode.OFFLINE:
+		_told_typing = false
+		return
+	if multiplayer.multiplayer_peer == null or not bool(contacts[active_id].get("online", false)):
+		return
+	var now := Time.get_ticks_msec()
+	if not has_text:
+		if _told_typing:
+			_told_typing = false
+			_typing_sent_at = 0
+			_rpc_typing.rpc_id(active_id, false)
+		return
+	if _told_typing and now - _typing_sent_at < TYPING_EVERY_MS:
+		return
+	_told_typing = true
+	_typing_sent_at = now
+	_rpc_typing.rpc_id(active_id, true)
+
+
+@rpc("any_peer", "call_remote", "unreliable")
+func _rpc_typing(typing: bool) -> void:
+	_apply_typing(multiplayer.get_remote_sender_id(), typing)
+
+
+func _apply_typing(id: int, typing: bool) -> void:
+	if not contacts.has(id):
+		return
+	var c: Dictionary = contacts[id]
+	var was := bool(c.get("typing", false))
+	c["typing"] = typing
+	if typing:
+		_typing_until[id] = Time.get_ticks_msec() + TYPING_HOLD_MS
+	else:
+		_typing_until.erase(id)
+	if was != typing:
+		peer_typing.emit(id, typing)
+
+
+func _process(_delta: float) -> void:
+	if _typing_until.is_empty():
+		return
+	var now := Time.get_ticks_msec()
+	for id in _typing_until.keys():
+		if now < int(_typing_until[id]):
+			continue
+		_typing_until.erase(id)
+		if contacts.has(id) and bool(contacts[id].get("typing", false)):
+			contacts[id]["typing"] = false
+			peer_typing.emit(id, false)
 
 
 func _on_peer_connected(id: int) -> void:
@@ -225,26 +618,47 @@ func _on_peer_connected(id: int) -> void:
 			active_id = 0
 	var c := _ensure_contact(id, "Guest", _peer_ip(id))
 	c["online"] = true
-	_rpc_hello.rpc_id(id, display_name, user_id, my_avatar_png, my_color)
+	_send_hello(id)
 	contacts_changed.emit()
+
+
+## Send both hello shapes: the old one for 0.2.x builds and the new one.
+## A build that does not know one of them prints an error, but the other works.
+func _send_hello(id: int = 0) -> void:
+	var info := {
+		"v": 2,
+		"name": display_name,
+		"uid": user_id,
+		"avatar": my_avatar_png,
+		"color": my_color,
+	}
+	if id == 0:
+		_rpc_hello.rpc(display_name, user_id, my_avatar_png, my_color)
+		_rpc_hello_v2.rpc(info)
+	else:
+		_rpc_hello.rpc_id(id, display_name, user_id, my_avatar_png, my_color)
+		_rpc_hello_v2.rpc_id(id, info)
 
 
 func _on_peer_disconnected(id: int) -> void:
 	if not contacts.has(id):
 		return
 	contacts[id]["online"] = false
+	_apply_typing(id, false)
 	_add_system(id, "%s left the chat." % contacts[id]["name"])
 	contacts_changed.emit()
 
 
 func _on_connected_to_server() -> void:
 	_connect_timer.stop()
+	cancel_auto_reconnect()
 	mode = Mode.CONNECTED
 	last_ip = _pending_ip
+	last_port = _join_port
 	_save_settings()
 	var c := _ensure_contact(HOST_ID, "Host", last_ip)
 	c["online"] = true
-	_rpc_hello.rpc_id(HOST_ID, display_name, user_id, my_avatar_png, my_color)
+	_send_hello(HOST_ID)
 	status_changed.emit()
 	contacts_changed.emit()
 	connected_ok.emit()
@@ -254,6 +668,10 @@ func _on_connection_failed() -> void:
 	_close_peer()
 	if start_host(port) != "":
 		status_changed.emit()
+	if auto_active:
+		_auto_timer.start()
+		contacts_changed.emit()
+		return
 	error_reported.emit("Could not connect. Check the IP, the port and the firewall of the other app.")
 	contacts_changed.emit()
 
@@ -261,12 +679,53 @@ func _on_connection_failed() -> void:
 func _on_connect_timeout() -> void:
 	if mode != Mode.CONNECTING:
 		return
-	var target := "%s:%d" % [_pending_ip, port]
+	var target := "%s:%d" % [_pending_ip, _join_port]
 	_close_peer()
 	if start_host(port) != "":
 		status_changed.emit()
+	if auto_active:
+		_auto_timer.start()
+		contacts_changed.emit()
+		return
 	error_reported.emit("Could not connect to %s. The other app may be closed, or the port is blocked." % target)
 	contacts_changed.emit()
+
+
+## After a dropped link, try the last host every few seconds.
+func start_auto_reconnect() -> void:
+	if last_ip == "" or auto_active:
+		return
+	_auto_ip = last_ip
+	_auto_left = AUTO_TRIES
+	auto_active = true
+	auto_status.emit("Trying to reach %s again ..." % _auto_ip)
+	_auto_timer.start()
+
+
+func cancel_auto_reconnect() -> void:
+	if not auto_active:
+		return
+	auto_active = false
+	if _auto_timer != null:
+		_auto_timer.stop()
+	auto_status.emit("")
+
+
+func _on_auto_tick() -> void:
+	if not auto_active:
+		return
+	if mode == Mode.CONNECTED:
+		cancel_auto_reconnect()
+		return
+	if _auto_left <= 0:
+		cancel_auto_reconnect()
+		error_reported.emit("Could not reach %s again. The app is listening on port %d." % [_auto_ip, port])
+		return
+	_auto_left -= 1
+	var err := join(_auto_ip, last_port, true)
+	if err != "":
+		start_host(port)
+		_auto_timer.start()
 
 
 func _on_server_disconnected() -> void:
@@ -277,6 +736,7 @@ func _on_server_disconnected() -> void:
 	if start_host(port) != "":
 		status_changed.emit()
 	contacts_changed.emit()
+	start_auto_reconnect()
 
 
 func _add_system(id: int, text: String) -> void:
@@ -297,6 +757,8 @@ func _ensure_contact(id: int, fallback_name := "", ip := "") -> Dictionary:
 			"history_key": "",
 			"online": true,
 			"unread": 0,
+			"typing": false,
+			"v2": false,
 			"greeted": false,
 			"messages": [],
 			"avatar": PackedByteArray(),
@@ -363,6 +825,11 @@ func delete_conversation(id: int) -> void:
 		return
 	var c: Dictionary = contacts[id]
 	history.remove_conversation(String(c.get("history_key", "")), String(c.get("ip", "")), String(c.get("uid", "")))
+	# Pictures of this chat are no longer needed on this computer.
+	for msg in c["messages"]:
+		var media := String(msg.get("image_path", ""))
+		if media != "":
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(media))
 	var was_online: bool = c.get("online", false)
 	contacts.erase(id)
 	if active_id == id:
@@ -408,7 +875,7 @@ func set_display_name(value: String) -> void:
 	display_name = clean
 	_save_settings()
 	if mode != Mode.OFFLINE and multiplayer.multiplayer_peer != null:
-		_rpc_hello.rpc(display_name, user_id, my_avatar_png, my_color)
+		_send_hello()
 
 
 func set_color(value: Color) -> void:
@@ -417,7 +884,7 @@ func set_color(value: Color) -> void:
 	my_color = value
 	_save_settings()
 	if mode != Mode.OFFLINE and multiplayer.multiplayer_peer != null:
-		_rpc_hello.rpc(display_name, user_id, my_avatar_png, my_color)
+		_send_hello()
 
 
 func _stamp() -> String:
@@ -439,12 +906,15 @@ func _peer_ip(id: int) -> String:
 
 
 func _load_settings() -> void:
+	first_run = true
 	var cfg := ConfigFile.new()
 	if cfg.load(SETTINGS_PATH) != OK:
 		return
 	display_name = String(cfg.get_value("chat", "name", ""))
+	first_run = display_name == ""
 	last_ip = String(cfg.get_value("chat", "last_ip", ""))
 	port = int(cfg.get_value("chat", "port", DEFAULT_PORT))
+	last_port = int(cfg.get_value("chat", "last_port", DEFAULT_PORT))
 	user_id = String(cfg.get_value("chat", "user_id", ""))
 	var stored := String(cfg.get_value("chat", "color", ""))
 	if stored != "":
@@ -456,6 +926,7 @@ func _save_settings() -> void:
 	cfg.set_value("chat", "name", display_name)
 	cfg.set_value("chat", "last_ip", last_ip)
 	cfg.set_value("chat", "port", port)
+	cfg.set_value("chat", "last_port", last_port)
 	cfg.set_value("chat", "user_id", user_id)
 	cfg.set_value("chat", "color", "#" + my_color.to_html(false))
 	cfg.save(SETTINGS_PATH)

@@ -14,6 +14,9 @@ var _title_bar: TitleBar
 var _updates: UpdateChecker
 var _update_version := ""
 var _tray: Tray
+var _alert: Alert
+var _save_dialog: FileDialog
+var _pending_save: Dictionary = {}
 var _pending_delete := 0
 var _was_maximized := false
 var _listen_error := ""
@@ -44,11 +47,15 @@ func _ready() -> void:
 	# Only a build from a file can replace itself.
 	_updates.auto = not OS.has_feature("editor")
 
+	_alert = Alert.new()
+	add_child(_alert)
+
 	_tray = Tray.new()
 	add_child(_tray)
 	_tray.restore_requested.connect(_restore_window)
 	_tray.quit_requested.connect(func() -> void: get_tree().quit())
 	get_window().close_requested.connect(_on_close_requested)
+	get_window().files_dropped.connect(_on_files_dropped)
 
 	_build()
 	_connect_signals()
@@ -58,8 +65,11 @@ func _ready() -> void:
 	_chat.set_self_color(client.my_color)
 	_chat.show_empty()
 	_start_listening()
+	_update_tray_info()
 
-	if client.last_ip != "":
+	if client.first_run:
+		_open_customize_dialog()
+	elif client.last_ip != "":
 		_try_reconnect()
 
 
@@ -93,6 +103,14 @@ func _build() -> void:
 
 	_chat = ChatView.new()
 	panel.add_child(_chat)
+
+	_save_dialog = FileDialog.new()
+	_save_dialog.use_native_dialog = true
+	_save_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_save_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
+	_save_dialog.title = "Save file"
+	_save_dialog.file_selected.connect(_on_save_path)
+	add_child(_save_dialog)
 
 	_dialog = ConnectDialog.new()
 	add_child(_dialog)
@@ -135,6 +153,14 @@ func _connect_signals() -> void:
 	_dialog.disconnect_requested.connect(_on_disconnect)
 	client.contacts_changed.connect(_on_contacts_changed)
 	client.message_added.connect(_on_message_added)
+	client.message_added.connect(_on_message_alert)
+	client.peer_typing.connect(_on_peer_typing)
+	client.auto_status.connect(_on_auto_status)
+	client.conversation_updated.connect(_on_conversation_updated)
+	_chat.typing_changed.connect(client.send_typing)
+	_chat.file_picked.connect(_on_file_picked)
+	_chat.save_requested.connect(_on_save_requested)
+	client.transfer_progress.connect(_on_transfer_progress)
 	client.status_changed.connect(_on_status_changed)
 	client.error_reported.connect(_on_error)
 	client.connected_ok.connect(_on_connected)
@@ -154,7 +180,7 @@ func _start_listening() -> void:
 
 
 func _open_dialog() -> void:
-	_dialog.open(client.port, client.status_text(), client.is_linked(), client.last_ip)
+	_dialog.open(client.last_port, client.status_text(), client.is_linked(), client.last_ip)
 	_dialog.set_local_addresses(_address_text())
 	_dialog.set_recents(client.history.recent)
 	_dialog.set_lan_hosts(_lan.hosts())
@@ -170,7 +196,7 @@ func _refresh_lan(_entry = null) -> void:
 func _try_reconnect() -> void:
 	_sidebar.set_empty_text("Reconnecting to %s:%d ..." % [client.last_ip, client.port])
 	_sidebar.show_contacts(client.contacts, client.active_id)
-	var err := client.join(client.last_ip, client.port)
+	var err := client.join(client.last_ip, client.last_port)
 	if err != "":
 		_sidebar.set_empty_text("")
 		_sidebar.show_contacts(client.contacts, client.active_id)
@@ -178,6 +204,7 @@ func _try_reconnect() -> void:
 
 
 func _on_host_requested(port: int) -> void:
+	client.stop_auto()
 	_sidebar.set_empty_text("")
 	var err := client.start_host(port)
 	if err != "":
@@ -193,6 +220,7 @@ func _on_host_requested(port: int) -> void:
 
 
 func _on_join_requested(ip: String, port: int) -> void:
+	client.stop_auto()
 	var err := client.join(ip, port)
 	if err != "":
 		_dialog.set_status(err, true)
@@ -348,6 +376,7 @@ func _on_status_changed() -> void:
 
 
 func _on_contacts_changed() -> void:
+	_update_tray_info()
 	if not client.contacts.is_empty():
 		_sidebar.set_empty_text("")
 	_sidebar.show_contacts(client.contacts, client.active_id)
@@ -363,6 +392,111 @@ func _on_message_added(id: int, msg: Dictionary) -> void:
 		_chat.add_message(msg)
 
 
+## Chime for a message the user cannot see right now: the window is hidden,
+## or the message is for a chat that is not open.
+func _on_message_alert(id: int, msg: Dictionary) -> void:
+	var w := get_window()
+	var hidden := w.mode == Window.MODE_MINIMIZED or not w.has_focus()
+	if not _should_alert(id, msg, hidden):
+		return
+	_alert.play()
+	if hidden:
+		w.request_attention()
+
+
+## Only the other person's messages chime, and only when the user cannot see
+## that message: the window is hidden, or another chat is open.
+func _should_alert(id: int, msg: Dictionary, hidden: bool) -> bool:
+	if msg.get("self", false) or msg.get("system", false):
+		return false
+	return hidden or id != client.active_id
+
+
+## A file dropped on the window goes to the open chat.
+func _on_files_dropped(files: PackedStringArray) -> void:
+	if files.is_empty():
+		return
+	_on_file_picked(files[0])
+
+
+func _on_file_picked(path: String) -> void:
+	var err := client.send_file(path)
+	if err != "":
+		_chat.set_transfer_text(err)
+
+
+func _on_transfer_progress(id: int, file_name: String, percent: int) -> void:
+	if id != client.active_id:
+		return
+	if percent >= 100:
+		_chat.set_transfer_text("")
+	else:
+		_chat.set_transfer_text("Sending %s ... %d%%" % [file_name, percent])
+
+
+func _on_save_requested(msg: Dictionary) -> void:
+	var path := String(msg.get("image_path", ""))
+	if not msg.has("file_data") and (path == "" or not FileAccess.file_exists(path)):
+		_chat.set_transfer_text("That file is no longer on this computer.")
+		return
+	_pending_save = msg
+	_save_dialog.current_file = String(msg.get("file_name", "file"))
+	_save_dialog.popup_centered_ratio(0.7)
+
+
+func _on_save_path(path: String) -> void:
+	if _pending_save.is_empty():
+		return
+	var msg := _pending_save
+	_pending_save = {}
+	var data: PackedByteArray = msg.get("file_data", PackedByteArray())
+	if data.is_empty():
+		var src_path := String(msg.get("image_path", ""))
+		var src := FileAccess.open(src_path, FileAccess.READ)
+		if src != null:
+			data = src.get_buffer(int(src.get_length()))
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		_chat.set_transfer_text("Could not save that file.")
+		return
+	f.store_buffer(data)
+	f.close()
+	_chat.set_transfer_text("")
+
+
+func _on_peer_typing(id: int, typing: bool) -> void:
+	if id == client.active_id:
+		_chat.set_peer_typing(typing)
+
+
+## Show the reconnect loop in the sidebar, and in the connect window if open.
+## A sent message changed, or a message that waited went out: redraw the chat.
+func _on_conversation_updated(id: int) -> void:
+	if id == client.active_id:
+		_open_contact(id)
+	_update_tray_info()
+
+
+## The tray tooltip shows how many messages wait for you.
+func _update_tray_info() -> void:
+	if _tray == null:
+		return
+	var unread := 0
+	for id in client.contacts:
+		unread += int(client.contacts[id].get("unread", 0))
+	var text := "%s %s" % [AppInfo.NAME, AppInfo.VERSION]
+	if unread > 0:
+		text += " · %d new" % unread
+	_tray.set_info(text)
+
+
+func _on_auto_status(text: String) -> void:
+	_sidebar.set_empty_text(text)
+	_sidebar.show_contacts(client.contacts, client.active_id)
+	if _dialog != null and _dialog.visible:
+		_dialog.set_status(text, false)
+
+
 func _open_contact(id: int) -> void:
 	if not client.contacts.has(id):
 		return
@@ -370,6 +504,7 @@ func _open_contact(id: int) -> void:
 	client.set_active(id)
 	var tint: Color = c.get("color", Avatar.color_for(String(c["name"])))
 	_chat.show_conversation(String(c["name"]), c["messages"], bool(c["online"]), tint, c.get("avatar_tex"))
+	_chat.set_peer_typing(bool(c.get("typing", false)))
 	_sidebar.show_contacts(client.contacts, id)
 
 

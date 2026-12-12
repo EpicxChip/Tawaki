@@ -21,6 +21,9 @@ var _pending: Image = null
 var _color := Color("#5865f2")
 var _selected := 0
 var _swatches: Array[Button] = []
+var _custom: Button
+var _picker: ColorPicker
+var _picker_popup: PopupPanel
 
 
 func _init() -> void:
@@ -66,12 +69,13 @@ func _init() -> void:
 	_name.text_submitted.connect(func(_text: String) -> void: _on_save())
 	v.add_child(_name)
 
-	v.add_child(_caption("Favorite color"))
+	v.add_child(_caption("Favorite color \u00b7 click the wheel for any color"))
 	var colors := HBoxContainer.new()
 	colors.add_theme_constant_override("separation", 8)
 	v.add_child(colors)
 	for i in Avatar.PALETTE.size():
 		colors.add_child(_swatch(i))
+	colors.add_child(_custom_swatch())
 
 	v.add_child(Style.hline())
 
@@ -136,6 +140,18 @@ func _init() -> void:
 	_file.file_selected.connect(_on_file_selected)
 	add_child(_file)
 
+	_picker = ColorPicker.new()
+	_picker.edit_alpha = false
+	_picker.picker_shape = ColorPicker.SHAPE_HSV_WHEEL
+	_picker.presets_visible = false
+	_picker.custom_minimum_size = Vector2(300, 0)
+	_picker.color_changed.connect(_pick_custom)
+
+	_picker_popup = PopupPanel.new()
+	_picker_popup.add_theme_stylebox_override("panel", Style.box(Style.PANEL, 10, 8, 8))
+	_picker_popup.add_child(_picker)
+	add_child(_picker_popup)
+
 
 func open(person: String, current: Texture2D = null, color := Color.TRANSPARENT) -> void:
 	_name.text = person
@@ -143,11 +159,13 @@ func open(person: String, current: Texture2D = null, color := Color.TRANSPARENT)
 	_pending = null
 	_status.text = ""
 	_color = color if color.a > 0.0 else Avatar.color_for(person)
-	_selected = maxi(Avatar.PALETTE.find(_color), 0)
-	_color = Avatar.PALETTE[_selected]
+	_selected = Avatar.PALETTE.find(_color)
+	if _selected >= 0:
+		_color = Avatar.PALETTE[_selected]
 	_preview.tint = _color
 	for i in _swatches.size():
 		_paint_swatch(i)
+	_paint_custom()
 	visible = true
 	_name.grab_focus()
 	_name.select_all()
@@ -155,6 +173,7 @@ func open(person: String, current: Texture2D = null, color := Color.TRANSPARENT)
 
 func close_dialog() -> void:
 	_file.hide()
+	_picker_popup.hide()
 	_pending = null
 	visible = false
 
@@ -204,6 +223,69 @@ func _pick_color(index: int) -> void:
 	_preview.tint = _color
 	_paint_swatch(old)
 	_paint_swatch(index)
+	_paint_custom()
+	_status.text = ""
+
+
+## The extra swatch that opens the full color picker.
+func _custom_swatch() -> Button:
+	var b := Button.new()
+	b.custom_minimum_size = Vector2(30, 30)
+	b.focus_mode = Control.FOCUS_NONE
+	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	b.tooltip_text = "Pick any color"
+	b.icon = _wheel_icon(24)
+	b.expand_icon = true
+	b.pressed.connect(_open_picker)
+	_custom = b
+	_paint_custom()
+	return b
+
+
+## A small color wheel, drawn pixel by pixel.
+func _wheel_icon(px: int) -> ImageTexture:
+	var img := Image.create(px, px, false, Image.FORMAT_RGBA8)
+	var mid := (px - 1) * 0.5
+	for y in px:
+		for x in px:
+			var dx := x - mid
+			var dy := y - mid
+			var d := sqrt(dx * dx + dy * dy)
+			if d > mid:
+				continue
+			var hue := fposmod(atan2(dy, dx) / TAU, 1.0)
+			img.set_pixel(x, y, Color.from_hsv(hue, clampf(d / mid, 0.0, 1.0), 0.95))
+	return ImageTexture.create_from_image(img)
+
+
+func _paint_custom() -> void:
+	if _custom == null:
+		return
+	var normal := Style.box(Style.INPUT, 15)
+	var hover := Style.box(Style.SIDEBAR_HOVER, 15)
+	if _selected < 0:
+		normal.border_color = Color.WHITE
+		normal.set_border_width_all(2)
+		hover.border_color = Color.WHITE
+		hover.set_border_width_all(2)
+	_custom.add_theme_stylebox_override("normal", normal)
+	_custom.add_theme_stylebox_override("hover", hover)
+	_custom.add_theme_stylebox_override("pressed", hover)
+	_custom.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+
+
+func _open_picker() -> void:
+	_picker.color = _color
+	_picker_popup.popup_centered()
+
+
+func _pick_custom(color: Color) -> void:
+	_color = color
+	_selected = Avatar.PALETTE.find(color)
+	_preview.tint = _color
+	for i in _swatches.size():
+		_paint_swatch(i)
+	_paint_custom()
 	_status.text = ""
 
 
@@ -273,6 +355,6 @@ func _on_dim_input(event: InputEvent) -> void:
 
 
 func _unhandled_key_input(event: InputEvent) -> void:
-	if visible and not _file.visible and event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+	if visible and not _file.visible and not _picker_popup.visible and event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 		close_dialog()
 		get_viewport().set_input_as_handled()

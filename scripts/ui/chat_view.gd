@@ -6,6 +6,9 @@ extends PanelContainer
 signal message_sent(text: String)
 signal connections_requested
 signal delete_requested
+signal typing_changed(has_text: bool)
+signal file_picked(path: String)
+signal save_requested(msg: Dictionary)
 
 var _body: VBoxContainer
 var _empty: Control
@@ -33,6 +36,9 @@ var _emote_menu: EmoteMenu
 var _emote_catcher: Control
 var _preview_row: HBoxContainer
 var _typing_guard := false
+var _peer_typing := false
+var _transfer: Label
+var _file_dialog: FileDialog
 
 
 func _init() -> void:
@@ -73,23 +79,37 @@ func _init() -> void:
 	root.add_child(_empty)
 	_build_emote_overlay()
 
+	_file_dialog = FileDialog.new()
+	_file_dialog.use_native_dialog = true
+	_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_file_dialog.title = "Send a picture or a file"
+	_file_dialog.filters = PackedStringArray([
+		"*.png, *.jpg, *.jpeg, *.webp ; Pictures",
+		"* ; Any file",
+	])
+	_file_dialog.file_selected.connect(func(path: String) -> void: file_picked.emit(path))
+	add_child(_file_dialog)
+
 
 func show_empty() -> void:
 	_close_emote_menu()
+	set_transfer_text("")
 	_body.visible = false
 	_empty.visible = true
 	_name = ""
 	_last_author = ""
 	_last_date = ""
 
-
 func show_conversation(display_name: String, messages: Array, online: bool, tint: Color, avatar_tex: Texture2D = null) -> void:
 	_close_emote_menu()
+	set_transfer_text("")
 	_body.visible = true
 	_empty.visible = false
 	_name = display_name
 	_last_author = ""
 	_last_date = ""
+	_peer_typing = false
 	_peer_avatar = avatar_tex
 	_peer_color = tint
 	_peer_avatars.clear()
@@ -217,10 +237,18 @@ func _build_input() -> Control:
 	outer.add_theme_constant_override("margin_right", 16)
 	outer.add_theme_constant_override("margin_bottom", 16)
 
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation", 2)
+	outer.add_child(column)
+
+	_transfer = Style.label("", 12, Style.MUTED, false, true)
+	_transfer.visible = false
+	column.add_child(_transfer)
+
 	var p := PanelContainer.new()
 	p.custom_minimum_size = Vector2(0, 46)
 	p.add_theme_stylebox_override("panel", Style.box(Style.INPUT, 8, 12, 6))
-	outer.add_child(p)
+	column.add_child(p)
 
 	var h := HBoxContainer.new()
 	h.add_theme_constant_override("separation", 10)
@@ -246,6 +274,21 @@ func _build_input() -> Control:
 	_preview_row.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_preview_row.visible = false
 	h.add_child(_preview_row)
+
+	var attach := Button.new()
+	attach.custom_minimum_size = Vector2(34, 34)
+	attach.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	attach.focus_mode = Control.FOCUS_NONE
+	attach.tooltip_text = "Send a picture or a file"
+	attach.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	attach.add_theme_stylebox_override("hover", Style.box(Color("#43454b"), 6))
+	attach.add_theme_stylebox_override("pressed", Style.box(Color("#4e5058"), 6))
+	attach.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	attach.pressed.connect(func() -> void: _file_dialog.popup_centered_ratio(0.7))
+	var clip := Icon.make(Icon.Kind.PLUS, Style.ICON, 18.0)
+	clip.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT, Control.PRESET_MODE_MINSIZE, 6)
+	attach.add_child(clip)
+	h.add_child(attach)
 
 	_emote_button = Button.new()
 	_emote_button.custom_minimum_size = Vector2(34, 34)
@@ -330,10 +373,22 @@ func _submit() -> void:
 	message_sent.emit(text)
 
 
+## Show or hide "typing ..." next to the name of the other person.
+func set_peer_typing(typing: bool) -> void:
+	if _peer_typing == typing:
+		return
+	_peer_typing = typing
+	_set_online(_online)
+
+
 func _set_online(online: bool) -> void:
 	_online = online
-	_state.text = "Online" if online else "Offline"
-	_state.add_theme_color_override("font_color", Style.GREEN if online else Style.FAINT)
+	if online and _peer_typing:
+		_state.text = "typing ..."
+		_state.add_theme_color_override("font_color", Style.ACCENT)
+	else:
+		_state.text = "Online" if online else "Offline"
+		_state.add_theme_color_override("font_color", Style.GREEN if online else Style.FAINT)
 	_input.editable = online
 	_send.disabled = not online
 	_send_icon.color = Color.WHITE if online else Color(1, 1, 1, 0.35)
@@ -435,10 +490,90 @@ func _message_row(msg: Dictionary, grouped: bool) -> Control:
 		var time_label := Style.label(String(msg.get("time", "")), 12, Style.FAINT)
 		time_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		head.add_child(time_label)
+		if bool(msg.get("pending", false)):
+			head.add_child(Style.label("Not sent yet", 11, Style.MUTED))
+		elif is_self and bool(msg.get("delivered", false)):
+			head.add_child(Style.label("Delivered", 11, Style.FAINT))
 		content.add_child(head)
 
-	content.add_child(_message_text(String(msg.get("text", ""))))
+	if msg.has("file_name"):
+		content.add_child(_file_row(msg))
+	else:
+		content.add_child(_message_text(String(msg.get("text", ""))))
 	return row
+
+
+## Text under the message box, such as "Sending picture.png ... 40%".
+func set_transfer_text(text: String) -> void:
+	if _transfer == null:
+		return
+	_transfer.text = text
+	_transfer.visible = text != ""
+
+
+func _file_row(msg: Dictionary) -> Control:
+	var file_name := String(msg.get("file_name", "File"))
+	var path := String(msg.get("image_path", ""))
+	var tex: Texture2D = null
+	if path != "" and FileAccess.file_exists(path):
+		var img := Image.new()
+		if img.load(path) == OK:
+			tex = ImageTexture.create_from_image(img)
+	if tex != null:
+		var panel := PanelContainer.new()
+		panel.add_theme_stylebox_override("panel", Style.box(Style.PANEL, 8, 6, 6))
+		panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+		var v := VBoxContainer.new()
+		v.add_theme_constant_override("separation", 4)
+		panel.add_child(v)
+		var pic := TextureRect.new()
+		pic.texture = tex
+		pic.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		pic.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		var wide := minf(280.0, float(tex.get_width()))
+		var tall := wide * float(tex.get_height()) / maxf(1.0, float(tex.get_width()))
+		pic.custom_minimum_size = Vector2(wide, maxf(40.0, tall))
+		v.add_child(pic)
+		var foot := HBoxContainer.new()
+		foot.add_theme_constant_override("separation", 8)
+		v.add_child(foot)
+		foot.add_child(Style.label(file_name, 12, Style.MUTED))
+		foot.add_child(Style.spacer(true))
+		var save_pic := Style.text_button("Save")
+		save_pic.pressed.connect(func() -> void: save_requested.emit(msg))
+		foot.add_child(save_pic)
+		return panel
+
+	var box := PanelContainer.new()
+	box.add_theme_stylebox_override("panel", Style.box(Style.PANEL, 8, 10, 8))
+	box.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 10)
+	box.add_child(h)
+	h.add_child(Icon.make(Icon.Kind.BUBBLE, Style.MUTED, 20.0))
+	var info := VBoxContainer.new()
+	info.add_theme_constant_override("separation", 2)
+	info.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	h.add_child(info)
+	info.add_child(Style.label(file_name, 14, Style.TEXT, true))
+	var kind := "picture" if bool(msg.get("image", false)) else "file"
+	info.add_child(Style.label("%s of %s" % [_size_text(int(msg.get("file_size", 0))), kind], 12, Style.FAINT))
+	var has_bytes: bool = msg.has("file_data")
+	var save := Style.text_button("Save" if has_bytes else "Not saved")
+	save.disabled = not has_bytes
+	save.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	if has_bytes:
+		save.pressed.connect(func() -> void: save_requested.emit(msg))
+	h.add_child(save)
+	return box
+
+
+func _size_text(size: int) -> String:
+	if size >= 1048576:
+		return "%.1f MB" % (size / 1048576.0)
+	if size >= 1024:
+		return "%d KB" % int(size / 1024)
+	return "%d bytes" % size
 
 
 func _build_emote_overlay() -> void:
@@ -497,6 +632,7 @@ func _on_emote_picked(emote_name: String) -> void:
 func _on_input_changed(_text: String = "") -> void:
 	_complete_emote()
 	_update_preview()
+	typing_changed.emit(_input.text.strip_edges() != "")
 
 
 ## Turns a typed :name into a closed :name: token as soon as it matches.

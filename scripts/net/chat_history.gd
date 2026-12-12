@@ -83,11 +83,33 @@ func record(ip: String, msg: Dictionary) -> void:
 	if not conversations.has(ip):
 		conversations[ip] = {"name": "", "messages": []}
 	var messages: Array = conversations[ip]["messages"]
-	messages.append(msg.duplicate(true))
+	messages.append(_storable(msg))
 	if messages.size() > MAX_MESSAGES:
 		messages = messages.slice(messages.size() - MAX_MESSAGES)
 		conversations[ip]["messages"] = messages
 	save_to_disk()
+
+
+## Replace a whole conversation, for example after sending queued messages.
+func set_messages(key: String, messages: Array) -> void:
+	if key == "":
+		return
+	if not conversations.has(key):
+		conversations[key] = {"name": "", "messages": []}
+	var kept: Array = []
+	for msg in messages:
+		kept.append(_storable(msg))
+	if kept.size() > MAX_MESSAGES:
+		kept = kept.slice(kept.size() - MAX_MESSAGES)
+	conversations[key]["messages"] = kept
+	save_to_disk()
+
+
+## Copy a message for the disk, without the bytes of a file.
+func _storable(msg: Dictionary) -> Dictionary:
+	var copy: Dictionary = msg.duplicate(true)
+	copy.erase("file_data")
+	return copy
 
 
 func touch_recent(ip: String, person: String, p_port: int, uid: String = "") -> void:
