@@ -13,6 +13,8 @@ const BUTTON := 26
 
 var _version_label: Label
 var _update_button: Button
+var _unread: Label
+var _unread_pill: PanelContainer
 
 
 class Glyph extends Control:
@@ -75,6 +77,15 @@ func _init() -> void:
 	updates.add_theme_constant_override("separation", 8)
 	row.add_child(updates)
 
+	# Messages the user has not read, so the window shows them when it is hidden.
+	_unread_pill = PanelContainer.new()
+	_unread_pill.visible = false
+	_unread_pill.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_unread_pill.add_theme_stylebox_override("panel", Style.box(Style.RED, 9, 7, 2))
+	updates.add_child(_unread_pill)
+	_unread = Style.label("", 11, Color.WHITE, true)
+	_unread_pill.add_child(_unread)
+
 	_update_button = Button.new()
 	_update_button.visible = false
 	_update_button.focus_mode = Control.FOCUS_NONE
@@ -129,6 +140,13 @@ func _window_button(glyph_kind: int, tooltip: String, hover: Color, pressed: Col
 	b.mouse_entered.connect(func() -> void: g.color = Color.WHITE)
 	b.mouse_exited.connect(func() -> void: g.color = Style.MUTED)
 	return b
+
+
+## Count the messages the user has not read, or hide the badge at 0.
+func set_unread(count: int) -> void:
+	_unread_pill.visible = count > 0
+	_unread.text = str(count) if count > 0 else ""
+	_unread_pill.tooltip_text = "%d messages to read" % count
 
 
 ## Show the update button with the version GitHub has.

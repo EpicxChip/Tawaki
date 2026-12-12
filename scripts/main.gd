@@ -18,11 +18,25 @@ var _updates: UpdateChecker
 var _update_version := ""
 var _tray: Tray
 var _alert: Alert
+var _notifier: Notifier
 var _save_dialog: FileDialog
 var _pending_save: Dictionary = {}
 var _pending_delete := 0
 var _was_maximized := false
 var _listen_error := ""
+## Changes each time the top strip changes, so an old timer does not hide a new text.
+var _banner_id := 0
+## True after a drop, until the link comes back. A first connect is no drop.
+var _link_down := false
+## True while the user holds the talk key.
+var _ptt_key_down := false
+## The talk key and its modifiers. The settings window can change them.
+var _ptt_key := KEY_SPACE
+## A mouse button can be the talk input. Zero means the talk input is a key.
+var _ptt_mouse := 0
+var _ptt_ctrl := true
+var _ptt_shift := false
+var _ptt_alt := false
 
 const TITLE_H := 36
 
@@ -57,6 +71,11 @@ func _ready() -> void:
 	_alert = Alert.new()
 	add_child(_alert)
 
+	_notifier = Notifier.new()
+	_notifier.name = "Notifier"
+	add_child(_notifier)
+	_notifier.opened.connect(_on_notification_opened)
+
 	_tray = Tray.new()
 	add_child(_tray)
 	_tray.restore_requested.connect(_restore_window)
@@ -66,6 +85,7 @@ func _ready() -> void:
 
 	_build()
 	_connect_signals()
+	_load_talk_key()
 	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	_sidebar.show_contacts(client.contacts, 0)
 	_chat.set_self_avatar(client.my_avatar_tex)
@@ -157,10 +177,12 @@ func _connect_signals() -> void:
 	_rail.add_pressed.connect(_open_dialog)
 	_rail.settings_pressed.connect(_settings.open)
 	_settings.profile_requested.connect(_on_settings_profile)
+	_settings.talk_key_changed.connect(_on_talk_key_changed)
 	_sidebar.contact_selected.connect(_open_contact)
 	_chat.message_sent.connect(client.send)
 	_chat.connections_requested.connect(_open_dialog)
 	_chat.delete_requested.connect(_confirm_delete)
+	_chat.message_delete_requested.connect(client.delete_message)
 	_confirm.confirmed.connect(_do_delete)
 	_sidebar.profile_pressed.connect(_open_customize_dialog)
 	_customize.saved.connect(_on_profile_saved)
@@ -170,13 +192,17 @@ func _connect_signals() -> void:
 	_dialog.disconnect_requested.connect(_on_disconnect)
 	client.contacts_changed.connect(_on_contacts_changed)
 	client.message_added.connect(_on_message_added)
+	client.message_deleted.connect(_on_message_deleted)
 	client.message_added.connect(_on_message_alert)
 	client.peer_typing.connect(_on_peer_typing)
 	client.auto_status.connect(_on_auto_status)
 	client.conversation_updated.connect(_on_conversation_updated)
+	client.link_lost.connect(_on_link_lost)
+	client.link_restored.connect(_on_link_restored)
 	_chat.call_requested.connect(_start_call)
 	calls.state_changed.connect(_update_call_panel)
 	calls.incoming_changed.connect(_update_call_panel)
+	calls.incoming_changed.connect(_on_incoming_call)
 	calls.talking_changed.connect(_on_call_talking)
 	calls.flags_changed.connect(_update_call_panel)
 	calls.ended.connect(_on_call_ended)
@@ -187,6 +213,7 @@ func _connect_signals() -> void:
 	panel.end_pressed.connect(func() -> void: calls.end_call())
 	panel.mute_toggled.connect(calls.set_muted)
 	panel.deafen_toggled.connect(calls.set_deafened)
+	panel.talk_held.connect(calls.set_talking_now)
 	_chat.typing_changed.connect(client.send_typing)
 	_chat.file_picked.connect(_on_file_picked)
 	_chat.save_requested.connect(_on_save_requested)
@@ -235,6 +262,7 @@ func _try_reconnect() -> void:
 
 func _on_host_requested(port: int) -> void:
 	client.stop_auto()
+	_hide_link_banner()
 	_sidebar.set_empty_text("")
 	var err := client.start_host(port)
 	if err != "":
@@ -251,6 +279,7 @@ func _on_host_requested(port: int) -> void:
 
 func _on_join_requested(ip: String, port: int) -> void:
 	client.stop_auto()
+	_hide_link_banner()
 	var err := client.join(ip, port)
 	if err != "":
 		_dialog.set_status(err, true)
@@ -260,6 +289,7 @@ func _on_join_requested(ip: String, port: int) -> void:
 
 func _on_disconnect() -> void:
 	client.disconnect_all()
+	_chat.hide_link_banner()
 	_start_listening()
 	_dialog.set_online(client.mode != ChatClient.Mode.OFFLINE)
 	var message := "Disconnected. Listening on UDP port %d again." % client.port
@@ -276,6 +306,59 @@ func _on_disconnect() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_on_close_requested()
+
+
+## Hold the talk key or mouse button to talk when push to talk is on.
+func _input(event: InputEvent) -> void:
+	# The settings window listens for a new key while it is open.
+	if _settings != null and _settings.visible:
+		return
+	if event is InputEventMouseButton:
+		if _ptt_mouse > 0 and event.button_index == _ptt_mouse and _mods_match(event):
+			_talk_press(event.pressed)
+		return
+	if not (event is InputEventKey) or event.echo:
+		return
+	if _ptt_key <= 0 or (event.keycode != _ptt_key and event.physical_keycode != _ptt_key):
+		return
+	if not _mods_match(event):
+		return
+	_talk_press(event.pressed)
+
+
+func _mods_match(event: InputEvent) -> bool:
+	return event.ctrl_pressed == _ptt_ctrl and event.shift_pressed == _ptt_shift and event.alt_pressed == _ptt_alt
+
+
+## Open or close the microphone with the talk input. Only a call hears it.
+func _talk_press(down: bool) -> void:
+	if calls == null:
+		return
+	if down and not _ptt_key_down:
+		_ptt_key_down = true
+		if calls.state == CallManager.State.ACTIVE:
+			calls.set_talking_now(true)
+			get_viewport().set_input_as_handled()
+	elif not down and _ptt_key_down:
+		_ptt_key_down = false
+		calls.set_talking_now(false)
+		get_viewport().set_input_as_handled()
+
+
+## Read the talk input from the settings file.
+func _load_talk_key() -> void:
+	var voice := VoiceSettings.load_from_disk()
+	_ptt_key = voice.push_to_talk_key
+	_ptt_mouse = voice.push_to_talk_mouse
+	_ptt_key_down = false
+	_ptt_ctrl = voice.push_to_talk_ctrl
+	_ptt_shift = voice.push_to_talk_shift
+	_ptt_alt = voice.push_to_talk_alt
+
+
+func _on_talk_key_changed() -> void:
+	_load_talk_key()
+	_ptt_key_down = false
 
 
 ## Keep the app in the tray. Quit only when there is no tray icon to return from.
@@ -306,6 +389,32 @@ func _restore_window() -> void:
 
 func _on_connected() -> void:
 	_dialog.close_dialog()
+
+
+## The link dropped. A red strip tells the user, even when no chat is open.
+func _on_link_lost(text: String) -> void:
+	_link_down = true
+	_banner_id += 1
+	_chat.show_link_banner(text, true)
+
+
+## The link is back. A green strip says so for a moment.
+func _on_link_restored() -> void:
+	if not _link_down:
+		return
+	_link_down = false
+	_banner_id += 1
+	var mine := _banner_id
+	_chat.show_link_banner("Reconnected", false)
+	await get_tree().create_timer(4.0).timeout
+	if mine == _banner_id:
+		_chat.hide_link_banner()
+
+
+func _hide_link_banner() -> void:
+	_link_down = false
+	_banner_id += 1
+	_chat.hide_link_banner()
 
 
 func _on_update_found(version: String, _url: String) -> void:
@@ -362,11 +471,13 @@ func _on_profile_saved(person: String, image: Image, color: Color) -> void:
 	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	_sidebar.show_contacts(client.contacts, client.active_id)
 	_chat.set_self_avatar(client.my_avatar_tex)
+	_chat.call_panel().set_self(client.my_avatar_tex, client.my_color)
 
 
 func _on_avatar_changed() -> void:
 	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 	_chat.set_self_avatar(client.my_avatar_tex)
+	_chat.call_panel().set_self(client.my_avatar_tex, client.my_color)
 
 
 func _confirm_delete() -> void:
@@ -418,7 +529,9 @@ func _on_contacts_changed() -> void:
 	if calls != null and calls.state != CallManager.State.IDLE:
 		var other: Dictionary = client.contacts.get(calls.peer_id, {})
 		if not bool(other.get("online", false)):
-			calls.end_call("The call ended. The other person left.")
+			calls.end_call("The call ended. The connection was lost.")
+		else:
+			_update_call_panel()
 	if not client.contacts.is_empty():
 		_sidebar.set_empty_text("")
 	_sidebar.show_contacts(client.contacts, client.active_id)
@@ -434,6 +547,11 @@ func _on_message_added(id: int, msg: Dictionary) -> void:
 		_chat.add_message(msg)
 
 
+func _on_message_deleted(id: int, mid: String) -> void:
+	if id == client.active_id:
+		_chat.remove_message(mid)
+
+
 ## Chime for a message the user cannot see right now: the window is hidden,
 ## or the message is for a chat that is not open.
 func _on_message_alert(id: int, msg: Dictionary) -> void:
@@ -444,6 +562,8 @@ func _on_message_alert(id: int, msg: Dictionary) -> void:
 	_alert.play()
 	if hidden:
 		w.request_attention()
+		_notifier.notify(String(msg.get("author", "New message")), _alert_text(msg), id)
+
 
 
 ## Only the other person's messages chime, and only when the user cannot see
@@ -452,6 +572,37 @@ func _should_alert(id: int, msg: Dictionary, hidden: bool) -> bool:
 	if msg.get("self", false) or msg.get("system", false):
 		return false
 	return hidden or id != client.active_id
+
+
+## What a desktop notification says under the name: the message, or the file.
+func _alert_text(msg: Dictionary) -> String:
+	var file_name := String(msg.get("file_name", ""))
+	if file_name != "":
+		return "Sent a file: " + file_name
+	return String(msg.get("text", ""))
+
+
+## A call comes in. The ring sounds. When the window is hidden, a desktop box
+## also says so, so a call in the tray is not missed.
+## Returns 1 when a box was sent, or -1 when it was not.
+func _on_incoming_call() -> int:
+	var w := get_window()
+	if w.mode != Window.MODE_MINIMIZED and w.has_focus():
+		return -1
+	w.request_attention()
+	return _notifier.notify("Incoming call", _incoming_call_text(), calls.peer_id)
+
+
+func _incoming_call_text() -> String:
+	var person := calls.peer_name if calls.peer_name != "" else "Someone"
+	return "%s is calling you. Open %s to answer." % [person, AppInfo.NAME]
+
+
+## A click on a desktop box. Show the window, and the chat of that box.
+func _on_notification_opened(contact_id: int) -> void:
+	if contact_id != 0 and client.contacts.has(contact_id):
+		_open_contact(contact_id)
+	_restore_window()
 
 
 ## A file dropped on the window goes to the open chat.
@@ -534,6 +685,12 @@ func _start_call() -> void:
 
 func _update_call_panel() -> void:
 	var panel := _chat.call_panel()
+	# Take the newest name, color and picture of the other person.
+	var other: Dictionary = client.contacts.get(calls.peer_id, {})
+	if calls.peer_id != 0 and not other.is_empty():
+		calls.peer_name = String(other.get("name", calls.peer_name))
+		calls.peer_color = other.get("color", calls.peer_color)
+		calls.peer_avatar = other.get("avatar_tex", null)
 	panel.set_self(client.my_avatar_tex, client.my_color)
 	match calls.state:
 		CallManager.State.IDLE:
@@ -545,6 +702,8 @@ func _update_call_panel() -> void:
 		CallManager.State.ACTIVE:
 			panel.show_active(calls.peer_name, calls.peer_avatar, calls.peer_color, client.display_name)
 	panel.set_flags(calls.muted, calls.deafened)
+	panel.set_push_to_talk(calls.push_to_talk)
+	panel.set_talk_key(VoiceSettings.key_label(_ptt_key, _ptt_mouse, _ptt_ctrl, _ptt_shift, _ptt_alt))
 	panel.set_talking(calls.self_talking, calls.peer_talking)
 
 
@@ -563,17 +722,20 @@ func _on_conversation_updated(id: int) -> void:
 	_update_tray_info()
 
 
-## The tray tooltip shows how many messages wait for you.
+## The tray tooltip, the title bar badge and the window title show how many
+## messages wait for you. The user sees them also when the window is hidden.
 func _update_tray_info() -> void:
-	if _tray == null:
-		return
 	var unread := 0
 	for id in client.contacts:
 		unread += int(client.contacts[id].get("unread", 0))
+	if _title_bar != null:
+		_title_bar.set_unread(unread)
 	var text := "%s %s" % [AppInfo.NAME, AppInfo.VERSION]
 	if unread > 0:
 		text += " · %d new" % unread
-	_tray.set_info(text)
+	get_window().title = text
+	if _tray != null:
+		_tray.set_info(text)
 
 
 func _on_auto_status(text: String) -> void:

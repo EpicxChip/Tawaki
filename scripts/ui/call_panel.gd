@@ -9,6 +9,8 @@ signal decline_pressed
 signal end_pressed
 signal mute_toggled(value: bool)
 signal deafen_toggled(value: bool)
+## The talk button went down (true) or up (false).
+signal talk_held(value: bool)
 
 enum Mode { HIDDEN, INCOMING, CALLING, ACTIVE }
 
@@ -24,8 +26,11 @@ var _accept: Button
 var _decline: Button
 var _mute: Button
 var _deafen: Button
+var _talk: Button
 var _end: Button
 var _mode := Mode.HIDDEN
+var _push_to_talk := false
+var _talk_key_text := "Ctrl+Space"
 
 
 func _init() -> void:
@@ -101,24 +106,59 @@ func _buttons(h: HBoxContainer) -> void:
 	_decline.pressed.connect(func() -> void: decline_pressed.emit())
 	h.add_child(_decline)
 
-	_mute = Style.text_button("Mute")
+	_talk = Style.primary_button("Talk")
+	_talk.visible = false
+	_talk.tooltip_text = "Hold this button, or %s, to open your microphone." % _talk_key_text
+	_talk.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_talk.button_down.connect(func() -> void: talk_held.emit(true))
+	_talk.button_up.connect(func() -> void: talk_held.emit(false))
+	h.add_child(_talk)
+
+	_mute = _icon_button(Icon.Kind.MIC, "Mute your microphone")
 	_mute.toggle_mode = true
-	_mute.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	_mute.tooltip_text = "Stop sending your voice"
 	_mute.toggled.connect(_on_mute)
 	h.add_child(_mute)
 
-	_deafen = Style.text_button("Deafen")
+	_deafen = _icon_button(Icon.Kind.HEADSET, "Stop hearing the other person")
 	_deafen.toggle_mode = true
-	_deafen.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	_deafen.tooltip_text = "Stop hearing the other person"
 	_deafen.toggled.connect(_on_deafen)
 	h.add_child(_deafen)
 
-	_end = Style.danger_button("End")
-	_end.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_end = _icon_button(Icon.Kind.PHONE_END, "End the call", true)
 	_end.pressed.connect(func() -> void: end_pressed.emit())
 	h.add_child(_end)
+
+
+## A round button that holds one icon. The tooltip says what it does.
+func _icon_button(kind: int, tip: String, red := false) -> Button:
+	var b := Button.new()
+	b.custom_minimum_size = Vector2(34, 34)
+	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	b.focus_mode = Control.FOCUS_NONE
+	b.tooltip_text = tip
+	if red:
+		b.add_theme_stylebox_override("normal", Style.box(Style.RED, 17))
+		b.add_theme_stylebox_override("hover", Style.box(Color("#c92a2f"), 17))
+		b.add_theme_stylebox_override("pressed", Style.box(Color("#a51f1f"), 17))
+	else:
+		b.add_theme_stylebox_override("normal", Style.box(Color(0, 0, 0, 0), 17))
+		b.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 17))
+		b.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 17))
+	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	var ic := Icon.make(kind, Color.WHITE if red else Style.MUTED, 20.0)
+	ic.name = "Icon"
+	ic.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT, Control.PRESET_MODE_MINSIZE, 7)
+	b.add_child(ic)
+	return b
+
+
+## Change the picture and the color of a button icon.
+func _paint(button: Button, kind: int, color: Color) -> void:
+	var ic := button.get_node("Icon") as Icon
+	if ic == null:
+		return
+	ic.kind = kind
+	ic.color = color
 
 
 func show_incoming(person: String, tex: Texture2D, color: Color, self_name: String) -> void:
@@ -136,6 +176,7 @@ func show_active(person: String, tex: Texture2D, color: Color, self_name: String
 func hide_panel() -> void:
 	_mode = Mode.HIDDEN
 	visible = false
+	_refresh_talk_button()
 	_set_talking(false, false)
 
 
@@ -143,13 +184,35 @@ func set_talking(self_talking: bool, peer_talking: bool) -> void:
 	_set_talking(self_talking, peer_talking)
 
 
+## Show or hide the talk button. The settings window changes this.
+func set_push_to_talk(value: bool) -> void:
+	_push_to_talk = value
+	_refresh_talk_button()
+
+
+## The talk key as the user sees it. The settings window changes this.
+func set_talk_key(text: String) -> void:
+	if _talk_key_text == text:
+		return
+	_talk_key_text = text
+	_talk.tooltip_text = "Hold this button, or %s, to open your microphone." % _talk_key_text
+
+
+func _refresh_talk_button() -> void:
+	_talk.visible = _push_to_talk and _mode == Mode.ACTIVE
+
+
 func set_flags(muted: bool, deafened: bool) -> void:
 	_mute.set_pressed_no_signal(muted)
 	_deafen.set_pressed_no_signal(deafened)
-	_mute.text = "Muted" if muted else "Mute"
-	_deafen.text = "Deafened" if deafened else "Deafen"
-	_mute.add_theme_color_override("font_color", Style.RED if muted else Style.MUTED)
-	_deafen.add_theme_color_override("font_color", Style.RED if deafened else Style.MUTED)
+	_paint_flags(muted, deafened)
+
+
+func _paint_flags(muted: bool, deafened: bool) -> void:
+	_paint(_mute, Icon.Kind.MIC_OFF if muted else Icon.Kind.MIC, Style.RED if muted else Style.MUTED)
+	_paint(_deafen, Icon.Kind.HEADSET_OFF if deafened else Icon.Kind.HEADSET, Style.RED if deafened else Style.MUTED)
+	_mute.tooltip_text = "Turn your microphone back on" if muted else "Mute your microphone"
+	_deafen.tooltip_text = "Hear the other person again" if deafened else "Stop hearing the other person"
 
 
 func _show(mode: int, person: String, tex: Texture2D, color: Color, self_name: String, title: String, status: String) -> void:
@@ -168,6 +231,7 @@ func _show(mode: int, person: String, tex: Texture2D, color: Color, self_name: S
 	_mute.visible = mode == Mode.ACTIVE
 	_deafen.visible = mode == Mode.ACTIVE
 	_end.visible = mode == Mode.ACTIVE
+	_refresh_talk_button()
 	if mode != Mode.ACTIVE:
 		set_flags(false, false)
 	_set_talking(false, false)
@@ -184,12 +248,10 @@ func _set_talking(self_talking: bool, peer_talking: bool) -> void:
 
 
 func _on_mute(value: bool) -> void:
-	_mute.text = "Muted" if value else "Mute"
-	_mute.add_theme_color_override("font_color", Style.RED if value else Style.MUTED)
+	_paint_flags(value, _deafen.button_pressed)
 	mute_toggled.emit(value)
 
 
 func _on_deafen(value: bool) -> void:
-	_deafen.text = "Deafened" if value else "Deafen"
-	_deafen.add_theme_color_override("font_color", Style.RED if value else Style.MUTED)
+	_paint_flags(_mute.button_pressed, value)
 	deafen_toggled.emit(value)

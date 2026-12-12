@@ -5,7 +5,7 @@ extends RefCounted
 ## whole app or to move to a new version.
 
 const NAME := "Tawaki"
-const VERSION := "0.2.3"
+const VERSION := "0.2.4"
 
 ## Where the app looks for new versions.
 const REPO := "EpicxChip/Tawaki"

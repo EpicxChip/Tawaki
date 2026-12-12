@@ -153,7 +153,8 @@ static func text_button(text: String) -> Button:
 	b.text = text
 	b.custom_minimum_size = Vector2(0, 32)
 	b.focus_mode = Control.FOCUS_NONE
-	b.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	# Every state keeps the same padding, so the text never gets cut on hover.
+	b.add_theme_stylebox_override("normal", box(Color(0, 0, 0, 0), 4, 8, 4))
 	b.add_theme_stylebox_override("hover", box(SIDEBAR_HOVER, 4, 8, 4))
 	b.add_theme_stylebox_override("pressed", box(SIDEBAR_ACTIVE, 4, 8, 4))
 	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())

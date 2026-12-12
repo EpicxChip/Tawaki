@@ -24,6 +24,10 @@ const CAPTURE_BUS := "Tawaki Voice"
 const TALK_LEVEL := 0.02
 ## Keep the talking border this long after the last loud piece.
 const TALK_HOLD := 0.35
+## A piece quieter than this counts as room noise when the gate is on.
+const GATE_LEVEL := 0.008
+## Keep the gate open this long after the last loud piece, so words stay whole.
+const GATE_HOLD := 0.25
 
 var state := State.IDLE
 var peer_id := 0
@@ -37,10 +41,16 @@ var self_talking := false
 var call_id := ""
 ## 1.0 is the normal volume. 0.0 is silent.
 var input_volume := 1.0
-var output_volume := 1.0
+var output_volume := 1.2
 var mic_testing := false
 ## Play your own microphone back through the speakers.
 var monitoring := false
+## The microphone opens only while the talk button or the talk key is held.
+var push_to_talk := false
+## Do not send quiet pieces, so room noise stays out of the call.
+var noise_gate := true
+## True while the user holds the talk button or the talk key.
+var ptt_held := false
 
 var _ring: Ringtone
 var _mic: AudioStreamPlayer
@@ -58,6 +68,8 @@ var _seq := 0
 var _seconds := 0.0
 var _self_hold := 0.0
 var _peer_hold := 0.0
+## Seconds the noise gate stays open after a loud piece.
+var _gate_hold := 0.0
 
 
 func _ready() -> void:
@@ -66,6 +78,8 @@ func _ready() -> void:
 	var voice := VoiceSettings.load_from_disk()
 	input_volume = voice.input_volume
 	output_volume = voice.output_volume
+	push_to_talk = voice.push_to_talk
+	noise_gate = voice.noise_gate
 	apply_devices()
 
 
@@ -135,6 +149,43 @@ func _apply_deafen(value: bool) -> void:
 		_peer_hold = 0.0
 	_update_talking()
 	flags_changed.emit()
+
+
+## Hold to talk: the microphone is closed until the user holds the button.
+func set_push_to_talk(value: bool) -> void:
+	if push_to_talk == value:
+		return
+	push_to_talk = value
+	if not value:
+		ptt_held = false
+	_save_talk_flags()
+	_update_talking()
+	flags_changed.emit()
+
+
+func set_noise_gate(value: bool) -> void:
+	if noise_gate == value:
+		return
+	noise_gate = value
+	_save_talk_flags()
+
+
+## The talk button or the talk key went down or up.
+func set_talking_now(value: bool) -> void:
+	if ptt_held == value:
+		return
+	ptt_held = value
+	if not value:
+		_self_hold = 0.0
+	_update_talking()
+	flags_changed.emit()
+
+
+func _save_talk_flags() -> void:
+	var voice := VoiceSettings.load_from_disk()
+	voice.push_to_talk = push_to_talk
+	voice.noise_gate = noise_gate
+	voice.save()
 
 
 func set_volumes(new_input: float, new_output: float) -> void:
@@ -257,6 +308,8 @@ func _finish(reason: String) -> void:
 	_self_hold = 0.0
 	_peer_hold = 0.0
 	_deafened_by_monitor = false
+	ptt_held = false
+	_gate_hold = 0.0
 	_ring.stop()
 	_stop_audio()
 	state_changed.emit()
@@ -363,6 +416,7 @@ func _start_audio() -> void:
 	_out = PackedFloat32Array()
 	_incoming = PackedFloat32Array()
 	_pos = 0.0
+	_gate_hold = 0.0
 
 
 func _stop_audio() -> void:
@@ -433,7 +487,8 @@ func _capture_voice() -> void:
 		mic_level.emit(clampf(sqrt(maxf(0.0, rms - 0.002)) * 4.0, 0.0, 1.0))
 	if monitoring:
 		_feed_monitor(buf)
-	if rms > TALK_LEVEL and not muted and not deafened:
+	var open := not muted and not deafened and (not push_to_talk or ptt_held)
+	if rms > TALK_LEVEL and open:
 		_self_hold = TALK_HOLD
 	_carry.append_array(mono)
 	var step := float(AudioServer.get_mix_rate()) / RATE
@@ -445,23 +500,41 @@ func _capture_voice() -> void:
 		var drop := int(_pos)
 		_carry = _carry.slice(drop)
 		_pos -= float(drop)
-	if muted or deafened or peer_id == 0:
+	if not open or peer_id == 0:
 		_out = PackedFloat32Array()
 		return
 	var offset := 0
 	while _out.size() - offset >= SAMPLES:
+		var quiet := _gate_shuts(offset)
 		if multiplayer.get_peers().has(peer_id):
 			var frame := PackedByteArray()
 			frame.resize(SAMPLES * 2)
 			for j in SAMPLES:
-				var s := int(clampf(_out[offset + j] * 1.6 * input_volume, -1.0, 1.0) * 32767.0)
+				var s := 0
+				if not quiet:
+					s = int(clampf(_out[offset + j] * 1.6 * input_volume, -1.0, 1.0) * 32767.0)
 				frame[j * 2] = s & 0xFF
 				frame[j * 2 + 1] = (s >> 8) & 0xFF
 			_seq += 1
 			_rpc_voice.rpc_id(peer_id, _seq, frame)
+		_gate_hold = maxf(0.0, _gate_hold - FRAME_MS / 1000.0)
 		offset += SAMPLES
 	if offset > 0:
 		_out = _out.slice(offset)
+
+
+## True when a piece is only room noise, so the app sends silence instead.
+func _gate_shuts(offset: int) -> bool:
+	if not noise_gate:
+		return false
+	var total := 0.0
+	for j in SAMPLES:
+		var v := _out[offset + j]
+		total += v * v
+	if sqrt(total / float(SAMPLES)) >= GATE_LEVEL:
+		_gate_hold = GATE_HOLD
+		return false
+	return _gate_hold <= 0.0
 
 
 func _play_voice() -> void:

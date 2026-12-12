@@ -4,6 +4,8 @@ extends Control
 ## Settings with tabs on the left. For now: voice and about.
 
 signal profile_requested
+## The user picked another talk key.
+signal talk_key_changed
 
 enum Tab { VOICE, ABOUT }
 
@@ -21,6 +23,11 @@ var _input_value: Label
 var _output_value: Label
 var _meter: ProgressBar
 var _monitor_button: Button
+var _push_to_talk: CheckBox
+var _noise_gate: CheckBox
+var _talk_key: Button
+## True while the window waits for the new talk key.
+var _capturing := false
 var _level := 0.0
 
 
@@ -96,6 +103,10 @@ func open() -> void:
 	_fill(_output_device, AudioServer.get_output_device_list(), _voice.output_device)
 	_input_slider.set_value_no_signal(_voice.input_volume * 100.0)
 	_output_slider.set_value_no_signal(_voice.output_volume * 100.0)
+	_push_to_talk.set_pressed_no_signal(_voice.push_to_talk)
+	_noise_gate.set_pressed_no_signal(_voice.noise_gate)
+	_capturing = false
+	_refresh_talk_key()
 	_input_value.text = "%d%%" % int(round(_voice.input_volume * 100.0))
 	_output_value.text = "%d%%" % int(round(_voice.output_volume * 100.0))
 	_meter.value = 0.0
@@ -110,6 +121,7 @@ func open() -> void:
 
 func close_dialog() -> void:
 	visible = false
+	_capturing = false
 	_level = 0.0
 	_meter.value = 0.0
 	if _calls != null:
@@ -166,6 +178,7 @@ func _tab_button(text: String, tab: int, parent: VBoxContainer) -> Button:
 
 func _select(tab: int) -> void:
 	_tab = tab
+	_capturing = false
 	_voice_page.visible = tab == Tab.VOICE
 	_about_page.visible = tab == Tab.ABOUT
 	_level = 0.0
@@ -189,10 +202,36 @@ func _build_voice() -> Control:
 	_input_device.item_selected.connect(func(_i: int) -> void: _device_changed(true))
 	v.add_child(_input_device)
 
-	var in_row := _volume_row("Input volume", func(value: float) -> void: _volume_changed(true, value))
+	var in_row := _volume_row("Input volume", 100.0, func(value: float) -> void: _volume_changed(true, value))
 	_input_slider = in_row[0]
 	_input_value = in_row[1]
 	v.add_child(in_row[2])
+
+	var modes := HBoxContainer.new()
+	modes.add_theme_constant_override("separation", 18)
+	_push_to_talk = _check("Push to talk", "")
+	_push_to_talk.toggled.connect(_on_push_to_talk)
+	modes.add_child(_push_to_talk)
+	# The talk key sits next to its check box. Click it, then press the new key.
+	_talk_key = Button.new()
+	_talk_key.custom_minimum_size = Vector2(120, 26)
+	_talk_key.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_talk_key.focus_mode = Control.FOCUS_NONE
+	_talk_key.clip_text = true
+	_talk_key.add_theme_stylebox_override("normal", Style.box(Style.INPUT, 5, 8, 3))
+	_talk_key.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 5, 8, 3))
+	_talk_key.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 5, 8, 3))
+	_talk_key.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_talk_key.add_theme_font_override("font", Style.font(true))
+	_talk_key.add_theme_font_size_override("font_size", 12)
+	_talk_key.add_theme_color_override("font_color", Style.TEXT_BRIGHT)
+	_talk_key.pressed.connect(_start_capture)
+	modes.add_child(_talk_key)
+	_noise_gate = _check("Cut background noise", "Quiet sounds from your room are not sent.")
+	_noise_gate.toggled.connect(_on_noise_gate)
+	modes.add_child(_noise_gate)
+	modes.add_child(Style.spacer(true))
+	v.add_child(modes)
 
 	v.add_child(Style.vspace(4))
 	v.add_child(_caption("Output device"))
@@ -200,7 +239,7 @@ func _build_voice() -> Control:
 	_output_device.item_selected.connect(func(_i: int) -> void: _device_changed(false))
 	v.add_child(_output_device)
 
-	var out_row := _volume_row("Output volume", func(value: float) -> void: _volume_changed(false, value))
+	var out_row := _volume_row("Output volume", 120.0, func(value: float) -> void: _volume_changed(false, value))
 	_output_slider = out_row[0]
 	_output_value = out_row[1]
 	v.add_child(out_row[2])
@@ -254,6 +293,19 @@ func _build_about() -> Control:
 	return v
 
 
+func _check(text: String, tip: String) -> CheckBox:
+	var c := CheckBox.new()
+	c.text = text
+	c.tooltip_text = tip
+	c.focus_mode = Control.FOCUS_NONE
+	c.add_theme_font_override("font", Style.font(true))
+	c.add_theme_font_size_override("font_size", 13)
+	c.add_theme_color_override("font_color", Style.TEXT)
+	c.add_theme_color_override("font_hover_color", Style.TEXT_BRIGHT)
+	c.add_theme_color_override("font_pressed_color", Style.TEXT_BRIGHT)
+	return c
+
+
 func _caption(text: String) -> Label:
 	return Style.label(text.to_upper(), 11, Style.MUTED, true)
 
@@ -271,21 +323,21 @@ func _device_picker() -> OptionButton:
 
 
 ## Returns [slider, value label, row].
-func _volume_row(title: String, on_change: Callable) -> Array:
+func _volume_row(title: String, start: float, on_change: Callable) -> Array:
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 2)
 	var head := HBoxContainer.new()
 	box.add_child(head)
 	head.add_child(_caption(title))
 	head.add_child(Style.spacer(true))
-	var value := Style.label("100%", 12, Style.MUTED)
+	var value := Style.label("%d%%" % int(start), 12, Style.MUTED)
 	head.add_child(value)
 
 	var s := HSlider.new()
 	s.min_value = 0.0
 	s.max_value = 150.0
 	s.step = 1.0
-	s.value = 100.0
+	s.value = start
 	s.custom_minimum_size = Vector2(0, 22)
 	s.add_theme_stylebox_override("slider", Style.box(Style.INPUT, 4, 0, 5))
 	s.add_theme_stylebox_override("grabber_area", Style.box(Style.ACCENT, 4, 0, 5))
@@ -335,6 +387,80 @@ func _volume_changed(is_input: bool, value: float) -> void:
 		_calls.set_volumes(_voice.input_volume, _voice.output_volume)
 
 
+func _on_push_to_talk(value: bool) -> void:
+	_voice.push_to_talk = value
+	_voice.save()
+	if _calls != null:
+		_calls.set_push_to_talk(value)
+
+
+## Show the talk key, or ask for one.
+func _refresh_talk_key() -> void:
+	var label := VoiceSettings.key_label(
+		_voice.push_to_talk_key,
+		_voice.push_to_talk_mouse,
+		_voice.push_to_talk_ctrl,
+		_voice.push_to_talk_shift,
+		_voice.push_to_talk_alt
+	)
+	_talk_key.text = "Waiting..." if _capturing else label
+	_talk_key.add_theme_color_override("font_color", Style.ACCENT if _capturing else Style.TEXT_BRIGHT)
+	_talk_key.tooltip_text = "Press a key or a mouse button. Esc cancels." if _capturing else "Change the talk key or mouse button"
+	_push_to_talk.tooltip_text = "Your microphone is open only while you hold %s or the Talk button in a call." % label
+
+
+func _start_capture() -> void:
+	_capturing = true
+	_refresh_talk_key()
+
+
+## Take the pressed key as the new talk key. Modifier keys wait for the real key.
+func _capture_key(event: InputEventKey) -> void:
+	if event.keycode == KEY_ESCAPE:
+		_capturing = false
+		_refresh_talk_key()
+		return
+	if event.keycode == KEY_CTRL or event.keycode == KEY_SHIFT or event.keycode == KEY_ALT or event.keycode == KEY_META:
+		return
+	_voice.push_to_talk_key = event.keycode
+	_voice.push_to_talk_mouse = 0
+	_voice.push_to_talk_ctrl = event.ctrl_pressed
+	_voice.push_to_talk_shift = event.shift_pressed
+	_voice.push_to_talk_alt = event.alt_pressed
+	_voice.save()
+	_capturing = false
+	_refresh_talk_key()
+	talk_key_changed.emit()
+
+
+## Take a mouse button as the talk input. The left button starts the capture.
+func _input(event: InputEvent) -> void:
+	if not visible or not _capturing or not (event is InputEventMouseButton) or not event.pressed:
+		return
+	if event.button_index == MOUSE_BUTTON_LEFT:
+		return
+	if event.button_index == MOUSE_BUTTON_WHEEL_UP or event.button_index == MOUSE_BUTTON_WHEEL_DOWN \
+			or event.button_index == MOUSE_BUTTON_WHEEL_LEFT or event.button_index == MOUSE_BUTTON_WHEEL_RIGHT:
+		return
+	_voice.push_to_talk_key = 0
+	_voice.push_to_talk_mouse = event.button_index
+	_voice.push_to_talk_ctrl = event.ctrl_pressed
+	_voice.push_to_talk_shift = event.shift_pressed
+	_voice.push_to_talk_alt = event.alt_pressed
+	_voice.save()
+	_capturing = false
+	_refresh_talk_key()
+	talk_key_changed.emit()
+	get_viewport().set_input_as_handled()
+
+
+func _on_noise_gate(value: bool) -> void:
+	_voice.noise_gate = value
+	_voice.save()
+	if _calls != null:
+		_calls.set_noise_gate(value)
+
+
 func _toggle_monitor() -> void:
 	if _calls == null:
 		return
@@ -360,6 +486,12 @@ func _on_dim_input(event: InputEvent) -> void:
 
 
 func _unhandled_key_input(event: InputEvent) -> void:
-	if visible and event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+	if not visible or not (event is InputEventKey) or not event.pressed or event.echo:
+		return
+	if _capturing:
+		_capture_key(event)
+		get_viewport().set_input_as_handled()
+		return
+	if event.keycode == KEY_ESCAPE:
 		close_dialog()
 		get_viewport().set_input_as_handled()

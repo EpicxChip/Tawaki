@@ -16,6 +16,12 @@ signal auto_status(text: String)
 signal transfer_progress(contact_id: int, file_name: String, percent: int)
 ## An old message changed: it was sent, or the other app received it.
 signal conversation_updated(contact_id: int)
+## The link is down, and the app tries to reach the other side again.
+signal link_lost(text: String)
+## The link came back after a drop.
+signal link_restored
+## A message went away, here or on the other side.
+signal message_deleted(contact_id: int, mid: String)
 
 const DEFAULT_PORT := 7777
 const MAX_CLIENTS := 8
@@ -88,6 +94,7 @@ func _ready() -> void:
 		_save_settings()
 	_load_my_avatar()
 	_prune_media()
+	load_saved_conversations()
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
@@ -163,7 +170,8 @@ func stop_auto() -> void:
 	cancel_auto_reconnect()
 
 
-func send(text: String) -> void:
+## Send a message. A reply carries the quoted text of the other message.
+func send(text: String, reply: Dictionary = {}) -> void:
 	text = text.strip_edges()
 	if text == "" or active_id == 0 or not contacts.has(active_id):
 		return
@@ -178,6 +186,8 @@ func send(text: String) -> void:
 		"mid": _new_mid(),
 		"delivered": false,
 	}
+	if not reply.is_empty():
+		msg["reply"] = reply.duplicate(true)
 	c["messages"].append(msg)
 	history.record(String(c.get("history_key", "")), msg)
 	if not bool(c["online"]):
@@ -195,7 +205,10 @@ func send(text: String) -> void:
 func _send_text(id: int, msg: Dictionary) -> void:
 	var c: Dictionary = contacts[id]
 	if bool(c.get("v2", false)):
-		_rpc_message_v2.rpc_id(id, String(msg["mid"]), String(msg["text"]), String(msg["time"]))
+		if msg.has("reply"):
+			_rpc_message_v3.rpc_id(id, String(msg["mid"]), String(msg["text"]), String(msg["time"]), msg["reply"])
+		else:
+			_rpc_message_v2.rpc_id(id, String(msg["mid"]), String(msg["text"]), String(msg["time"]))
 	else:
 		_rpc_message.rpc_id(id, String(msg["text"]), String(msg["time"]))
 
@@ -291,6 +304,7 @@ func _rpc_hello_v2(info: Dictionary) -> void:
 
 func _apply_hello(id: int, info: Dictionary) -> void:
 	var c := _ensure_contact(id, String(info.get("name", "")))
+	var was_saved := false
 	var peer_name := String(info.get("name", ""))
 	var peer_uid := String(info.get("uid", ""))
 	var peer_color := Color(info.get("color", Color.TRANSPARENT))
@@ -316,6 +330,7 @@ func _apply_hello(id: int, info: Dictionary) -> void:
 			if not existing.is_empty():
 				c["messages"].append_array(existing)
 	var hkey := String(c["history_key"])
+	was_saved = _drop_saved_for(hkey, String(c.get("uid", "")), String(c.get("ip", "")), id)
 	history.set_name(hkey, String(c["name"]))
 	if not c.get("greeted", false):
 		c["greeted"] = true
@@ -328,6 +343,8 @@ func _apply_hello(id: int, info: Dictionary) -> void:
 		history.touch_recent(last_ip, String(c["name"]), last_port, String(c["uid"]))
 	contacts_changed.emit()
 	_flush_pending(id)
+	if was_saved:
+		conversation_updated.emit(id)
 
 
 ## Send a picture or a file to the open chat. The other app gets the bytes
@@ -516,11 +533,21 @@ func _rpc_message_v2(mid: String, text: String, stamp: String) -> void:
 	_rpc_delivered.rpc_id(id, mid)
 
 
-func _store_message(id: int, mid: String, text: String, stamp: String) -> void:
+## A message that quotes an older one. Older builds get it as plain text.
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_message_v3(mid: String, text: String, stamp: String, reply: Dictionary) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	_store_message(id, mid, text, stamp, reply)
+	_rpc_delivered.rpc_id(id, mid)
+
+
+func _store_message(id: int, mid: String, text: String, stamp: String, reply: Dictionary = {}) -> void:
 	var c := _ensure_contact(id)
 	var msg := {"self": false, "author": String(c["name"]), "text": text, "time": stamp, "date": _today()}
 	if mid != "":
 		msg["mid"] = mid
+	if not reply.is_empty():
+		msg["reply"] = reply.duplicate(true)
 	c["messages"].append(msg)
 	history.record(String(c.get("history_key", "")), msg)
 	if id != active_id:
@@ -528,6 +555,42 @@ func _store_message(id: int, mid: String, text: String, stamp: String) -> void:
 	_apply_typing(id, false)
 	message_added.emit(id, msg)
 	contacts_changed.emit()
+
+
+## Delete one of your messages. The other side loses it too.
+func delete_message(mid: String) -> void:
+	if mid == "" or active_id == 0 or not contacts.has(active_id):
+		return
+	var c: Dictionary = contacts[active_id]
+	var messages: Array = c["messages"]
+	for i in range(messages.size() - 1, -1, -1):
+		var msg: Dictionary = messages[i]
+		if String(msg.get("mid", "")) != mid or not bool(msg.get("self", false)):
+			continue
+		messages.remove_at(i)
+		history.set_messages(String(c.get("history_key", "")), messages)
+		message_deleted.emit(active_id, mid)
+		contacts_changed.emit()
+		if bool(c.get("online", false)) and bool(c.get("v2", false)):
+			_rpc_message_deleted.rpc_id(active_id, mid)
+		return
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_message_deleted(mid: String) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if mid == "" or not contacts.has(id):
+		return
+	var c: Dictionary = contacts[id]
+	var messages: Array = c["messages"]
+	for i in range(messages.size() - 1, -1, -1):
+		if String(messages[i].get("mid", "")) != mid:
+			continue
+		messages.remove_at(i)
+		history.set_messages(String(c.get("history_key", "")), messages)
+		message_deleted.emit(id, mid)
+		contacts_changed.emit()
+		return
 
 
 ## The other app says it got one of your messages.
@@ -659,6 +722,7 @@ func _on_connected_to_server() -> void:
 	var c := _ensure_contact(HOST_ID, "Host", last_ip)
 	c["online"] = true
 	_send_hello(HOST_ID)
+	link_restored.emit()
 	status_changed.emit()
 	contacts_changed.emit()
 	connected_ok.emit()
@@ -699,6 +763,7 @@ func start_auto_reconnect() -> void:
 	_auto_left = AUTO_TRIES
 	auto_active = true
 	auto_status.emit("Trying to reach %s again ..." % _auto_ip)
+	link_lost.emit("Connection lost. Trying to reach %s again ..." % _auto_ip)
 	_auto_timer.start()
 
 
@@ -718,8 +783,10 @@ func _on_auto_tick() -> void:
 		cancel_auto_reconnect()
 		return
 	if _auto_left <= 0:
+		var target := _auto_ip
 		cancel_auto_reconnect()
-		error_reported.emit("Could not reach %s again. The app is listening on port %d." % [_auto_ip, port])
+		link_lost.emit("Could not reach %s again." % target)
+		error_reported.emit("Could not reach %s again. The app is listening on port %d." % [target, port])
 		return
 	_auto_left -= 1
 	var err := join(_auto_ip, last_port, true)
@@ -853,8 +920,83 @@ func _stored_messages(key: String, ip: String) -> Array:
 
 
 func _reset_contacts() -> void:
-	contacts.clear()
-	active_id = 0
+	# Saved chats stay in the list. Only the contacts of the old link go away.
+	for id in contacts.keys():
+		if int(id) >= 0:
+			contacts.erase(id)
+	if not contacts.has(active_id):
+		active_id = 0
+
+
+## Show the chats from the disk in the list, also with no connection.
+## They have no peer, so the app gives them a negative id.
+func load_saved_conversations() -> void:
+	var keys: Array = []
+	for item in history.recent:
+		var key := String(item.get("uid", ""))
+		if key == "":
+			key = String(item.get("ip", ""))
+		if key != "" and not keys.has(key):
+			keys.append(key)
+	for key in history.conversations.keys():
+		if not keys.has(String(key)):
+			keys.append(String(key))
+	var next_id := -1
+	for key in keys:
+		var k := String(key)
+		var messages := history.messages_for(k)
+		if k == "" or messages.is_empty():
+			continue
+		var person := history.name_for(k)
+		if person == "":
+			person = "Saved chat"
+		var c := {
+			"name": person,
+			"color": Avatar.color_for(person),
+			"ip": "",
+			"uid": "",
+			"history_key": k,
+			"online": false,
+			"unread": 0,
+			"typing": false,
+			"v2": false,
+			"greeted": false,
+			"messages": messages,
+			"avatar": PackedByteArray(),
+			"avatar_tex": null,
+		}
+		for item in history.recent:
+			var ikey := String(item.get("uid", ""))
+			if ikey == "":
+				ikey = String(item.get("ip", ""))
+			if ikey != k:
+				continue
+			c["uid"] = String(item.get("uid", ""))
+			c["ip"] = String(item.get("ip", ""))
+		contacts[next_id] = c
+		next_id -= 1
+
+
+## Drop the saved copy of a chat when the real person comes online.
+## True when the open chat was that copy, so the screen must draw again.
+func _drop_saved_for(key: String, uid: String, ip: String, keep_id: int) -> bool:
+	var moved := false
+	for id in contacts.keys():
+		if int(id) >= 0 or int(id) == keep_id:
+			continue
+		var c: Dictionary = contacts[id]
+		var same := key != "" and String(c.get("history_key", "")) == key
+		if uid != "" and String(c.get("uid", "")) == uid:
+			same = true
+		if ip != "" and String(c.get("ip", "")) == ip:
+			same = true
+		if not same:
+			continue
+		if active_id == int(id):
+			active_id = keep_id
+			moved = true
+		contacts.erase(id)
+	return moved
 	contacts_changed.emit()
 
 

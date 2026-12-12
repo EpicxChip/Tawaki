@@ -3,7 +3,8 @@ extends PanelContainer
 
 ## Header, message history and the message box for one conversation.
 
-signal message_sent(text: String)
+signal message_sent(text: String, reply: Dictionary)
+signal message_delete_requested(mid: String)
 signal connections_requested
 signal delete_requested
 signal typing_changed(has_text: bool)
@@ -41,6 +42,20 @@ var _peer_typing := false
 var _transfer: Label
 var _file_dialog: FileDialog
 var _call_panel: CallPanel
+var _banner: PanelContainer
+var _banner_label: Label
+var _search_bar: PanelContainer
+var _search_input: LineEdit
+var _search_count: Label
+var _messages: Array = []
+var _search_query := ""
+var _search_guard := false
+var _reply: Dictionary = {}
+var _reply_bar: PanelContainer
+var _reply_label: Label
+var _reply_preview: Label
+var _msg_menu: MessageMenu
+var _menu_target: Dictionary = {}
 
 
 func _init() -> void:
@@ -50,6 +65,10 @@ func _init() -> void:
 	var root := VBoxContainer.new()
 	root.add_theme_constant_override("separation", 0)
 	add_child(root)
+
+	# A strip above everything tells the user when the link drops.
+	_banner = _build_banner()
+	root.add_child(_banner)
 
 	# The call bar stays outside the chat body, so a call can be answered
 	# also when no conversation is open.
@@ -61,6 +80,7 @@ func _init() -> void:
 	_body.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	root.add_child(_body)
 	_body.add_child(_build_header())
+	_body.add_child(_build_search())
 
 	_scroll = ScrollContainer.new()
 	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -101,26 +121,32 @@ func _init() -> void:
 
 func show_empty() -> void:
 	_close_emote_menu()
+	_close_message_menu()
+	_cancel_reply()
 	set_transfer_text("")
 	_body.visible = false
 	_empty.visible = true
 	_name = ""
 	_last_author = ""
 	_last_date = ""
+	_messages.clear()
+	_hide_search()
 
 func show_conversation(display_name: String, messages: Array, online: bool, tint: Color, avatar_tex: Texture2D = null) -> void:
 	_close_emote_menu()
 	set_transfer_text("")
 	_body.visible = true
 	_empty.visible = false
+	# The search belongs to one conversation.
+	if _name != display_name:
+		_hide_search()
+		_cancel_reply()
 	_name = display_name
 	_last_author = ""
 	_last_date = ""
 	_peer_typing = false
 	_peer_avatar = avatar_tex
 	_peer_color = tint
-	_peer_avatars.clear()
-	_self_avatars.clear()
 
 	_avatar.display_name = display_name
 	_avatar.tint = tint
@@ -130,18 +156,8 @@ func show_conversation(display_name: String, messages: Array, online: bool, tint
 	_input.placeholder_text = "Message @%s" % display_name
 	_set_online(online)
 
-	for c in _list.get_children():
-		_list.remove_child(c)
-		c.queue_free()
-
-	_add_intro(display_name, tint, avatar_tex)
-	var count := 0
-	for msg in messages:
-		_append(msg)
-		count += 1
-	if count == 0:
-		_list.add_child(Style.label("No messages yet. Say hello!", 15, Style.MUTED))
-	_scroll_to_bottom()
+	_messages = messages.duplicate()
+	_render()
 
 
 func update_header(display_name: String, online: bool, avatar_tex: Texture2D = null, color := Color.TRANSPARENT) -> void:
@@ -164,8 +180,96 @@ func update_header(display_name: String, online: bool, avatar_tex: Texture2D = n
 
 
 func add_message(msg: Dictionary) -> void:
+	_messages.append(msg)
+	if _search_query != "":
+		_render()
+		return
 	_append(msg)
 	_scroll_to_bottom()
+
+
+## Draw the chat again. A search shows only the messages that match.
+func _render() -> void:
+	for c in _list.get_children():
+		_list.remove_child(c)
+		c.queue_free()
+	_peer_avatars.clear()
+	_self_avatars.clear()
+	_last_author = ""
+	_last_date = ""
+	_add_intro(_name, _peer_color, _peer_avatar)
+	var shown := _visible_messages()
+	for msg in shown:
+		_append(msg)
+	if shown.is_empty():
+		var empty_text := ("No message matches \"%s\"." % _search_query) if _search_query != "" else "No messages yet. Say hello!"
+		_list.add_child(Style.label(empty_text, 15, Style.MUTED))
+	_update_search_count(shown.size())
+	if _search_query == "":
+		_scroll_to_bottom()
+	else:
+		_scroll.scroll_vertical = 0
+
+
+func _visible_messages() -> Array:
+	if _search_query == "":
+		return _messages
+	var out: Array = []
+	for msg in _messages:
+		if msg.get("system", false):
+			continue
+		var text := "%s %s" % [String(msg.get("text", "")), String(msg.get("file_name", ""))]
+		if text.to_lower().contains(_search_query):
+			out.append(msg)
+	return out
+
+
+func _update_search_count(count: int) -> void:
+	if _search_count == null or not _search_bar.visible:
+		return
+	if _search_query == "":
+		_search_count.text = ""
+	elif count == 0:
+		_search_count.text = "No result"
+	elif count == 1:
+		_search_count.text = "1 result"
+	else:
+		_search_count.text = "%d results" % count
+
+
+func _toggle_search() -> void:
+	if _name == "":
+		return
+	if _search_bar.visible:
+		_hide_search()
+		return
+	_search_bar.visible = true
+	_search_input.grab_focus()
+	_on_search_text(_search_input.text)
+
+
+func _hide_search() -> void:
+	_search_bar.visible = false
+	_search_guard = true
+	_search_input.clear()
+	_search_guard = false
+	_search_query = ""
+	_update_search_count(0)
+	if _name != "":
+		_render()
+
+
+func _on_search_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+		_hide_search()
+		get_viewport().set_input_as_handled()
+
+
+func _on_search_text(text: String) -> void:
+	if _search_guard:
+		return
+	_search_query = text.strip_edges().to_lower()
+	_render()
 
 
 ## The color of your own name, on your screen.
@@ -222,10 +326,32 @@ func _build_header() -> Control:
 	h.add_child(_state)
 	h.add_child(Style.spacer(true))
 
-	var call_button := Style.text_button("Call")
+	var search := Button.new()
+	search.custom_minimum_size = Vector2(32, 32)
+	search.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	search.focus_mode = Control.FOCUS_NONE
+	search.tooltip_text = "Search this conversation"
+	search.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	search.add_theme_stylebox_override("hover", Style.box(Color("#3a3c41"), 4))
+	search.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 4))
+	search.pressed.connect(_toggle_search)
+	var glass := Icon.make(Icon.Kind.SEARCH, Style.MUTED, 18.0)
+	glass.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	search.add_child(glass)
+	h.add_child(search)
+
+	var call_button := Button.new()
+	call_button.custom_minimum_size = Vector2(32, 32)
 	call_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	call_button.focus_mode = Control.FOCUS_NONE
 	call_button.tooltip_text = "Start a voice call"
+	call_button.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	call_button.add_theme_stylebox_override("hover", Style.box(Color("#3a3c41"), 4))
+	call_button.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 4))
 	call_button.pressed.connect(func() -> void: call_requested.emit())
+	var phone := Icon.make(Icon.Kind.PHONE, Style.MUTED, 20.0)
+	phone.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	call_button.add_child(phone)
 	h.add_child(call_button)
 
 	var delete := Button.new()
@@ -257,6 +383,30 @@ func _build_input() -> Control:
 	_transfer = Style.label("", 12, Style.MUTED, false, true)
 	_transfer.visible = false
 	column.add_child(_transfer)
+
+	# The reply shows the quoted message until the user sends or cancels it.
+	_reply_bar = PanelContainer.new()
+	_reply_bar.visible = false
+	var rb := Style.box(Style.PANEL, 6, 10, 4)
+	rb.border_color = Style.DIVIDER_SOFT
+	rb.border_width_left = 2
+	_reply_bar.add_theme_stylebox_override("panel", rb)
+	column.add_child(_reply_bar)
+	var rh := HBoxContainer.new()
+	rh.add_theme_constant_override("separation", 8)
+	_reply_bar.add_child(rh)
+	_reply_label = Style.label("Replying", 12, Style.MUTED)
+	_reply_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	rh.add_child(_reply_label)
+	_reply_preview = Style.label("", 12, Style.FAINT, false, true)
+	_reply_preview.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_reply_preview.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	rh.add_child(_reply_preview)
+	var cancel_reply := Style.text_button("X")
+	cancel_reply.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	cancel_reply.tooltip_text = "Cancel the reply"
+	cancel_reply.pressed.connect(_cancel_reply)
+	rh.add_child(cancel_reply)
 
 	var p := PanelContainer.new()
 	p.custom_minimum_size = Vector2(0, 46)
@@ -340,6 +490,70 @@ func _build_input() -> Control:
 	return outer
 
 
+func _build_banner() -> PanelContainer:
+	var p := PanelContainer.new()
+	p.visible = false
+	p.add_theme_stylebox_override("panel", Style.box(Style.RED, 0, 16, 6))
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 8)
+	p.add_child(h)
+	_banner_label = Style.label("", 13, Color.WHITE, true)
+	_banner_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	h.add_child(_banner_label)
+	h.add_child(Style.spacer(true))
+	return p
+
+
+## Show a strip at the top: the link is down (red) or it came back (green).
+func show_link_banner(text: String, bad: bool) -> void:
+	_banner_label.text = text
+	_banner.visible = text != ""
+	_banner.add_theme_stylebox_override("panel", Style.box(Style.RED if bad else Style.GREEN, 0, 16, 6))
+
+
+func hide_link_banner() -> void:
+	_banner.visible = false
+
+
+func _build_search() -> Control:
+	_search_bar = PanelContainer.new()
+	_search_bar.visible = false
+	var sb := Style.box(Style.PANEL, 0, 16, 6)
+	sb.border_color = Style.DIVIDER
+	sb.border_width_bottom = 1
+	_search_bar.add_theme_stylebox_override("panel", sb)
+
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 10)
+	_search_bar.add_child(h)
+
+	_search_input = LineEdit.new()
+	_search_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_search_input.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_search_input.placeholder_text = "Search this conversation"
+	_search_input.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	_search_input.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_search_input.add_theme_color_override("font_color", Style.TEXT)
+	_search_input.add_theme_color_override("font_placeholder_color", Style.FAINT)
+	_search_input.add_theme_color_override("caret_color", Style.TEXT)
+	_search_input.add_theme_font_size_override("font_size", 14)
+	_search_input.add_theme_constant_override("minimum_character_width", 1)
+	_search_input.text_changed.connect(_on_search_text)
+	_search_input.gui_input.connect(_on_search_input)
+	h.add_child(_search_input)
+
+	_search_count = Style.label("", 12, Style.MUTED)
+	_search_count.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	h.add_child(_search_count)
+
+	var close := Style.text_button("X")
+	close.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	close.tooltip_text = "Close the search"
+	close.pressed.connect(_hide_search)
+	h.add_child(close)
+	return _search_bar
+
+
 func _build_empty() -> Control:
 	var center := CenterContainer.new()
 	center.visible = false
@@ -383,7 +597,9 @@ func _submit() -> void:
 	if text == "":
 		return
 	_input.clear()
-	message_sent.emit(text)
+	var reply := _reply
+	_cancel_reply()
+	message_sent.emit(text, reply)
 
 
 ## Show or hide "typing ..." next to the name of the other person.
@@ -466,6 +682,7 @@ func _message_row(msg: Dictionary, grouped: bool) -> Control:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 16)
 	row.mouse_filter = Control.MOUSE_FILTER_PASS
+	row.gui_input.connect(_on_message_input.bind(msg))
 
 	var author := String(msg.get("author", "?"))
 	var is_self: bool = msg.get("self", false)
@@ -508,6 +725,9 @@ func _message_row(msg: Dictionary, grouped: bool) -> Control:
 		elif is_self and bool(msg.get("delivered", false)):
 			head.add_child(Style.label("Delivered", 11, Style.FAINT))
 		content.add_child(head)
+
+	if msg.get("reply") is Dictionary:
+		content.add_child(_reply_block(msg["reply"]))
 
 	if msg.has("file_name"):
 		content.add_child(_file_row(msg))
@@ -612,6 +832,12 @@ func _build_emote_overlay() -> void:
 	_emote_menu.picked.connect(_on_emote_picked)
 	_overlay.add_child(_emote_menu)
 
+	_msg_menu = MessageMenu.new()
+	_msg_menu.reply_pressed.connect(_on_menu_reply)
+	_msg_menu.copy_pressed.connect(_on_menu_copy)
+	_msg_menu.delete_pressed.connect(_on_menu_delete)
+	_overlay.add_child(_msg_menu)
+
 
 func _toggle_emote_menu() -> void:
 	if _emote_menu.visible:
@@ -628,12 +854,19 @@ func _toggle_emote_menu() -> void:
 
 func _close_emote_menu() -> void:
 	_emote_menu.visible = false
-	_emote_catcher.visible = false
+	_emote_catcher.visible = _msg_menu != null and _msg_menu.visible
+
+
+func _close_message_menu() -> void:
+	_msg_menu.visible = false
+	if not _emote_menu.visible:
+		_emote_catcher.visible = false
 
 
 func _on_catcher_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and event.pressed:
 		_close_emote_menu()
+		_close_message_menu()
 
 
 func _on_emote_picked(emote_name: String) -> void:
@@ -709,11 +942,134 @@ func _message_text(raw: String) -> RichTextLabel:
 
 
 func _unhandled_key_input(event: InputEvent) -> void:
-	if not _emote_menu.visible:
+	if not (event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE):
 		return
-	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+	if _msg_menu.visible:
+		_close_message_menu()
+		get_viewport().set_input_as_handled()
+	elif _emote_menu.visible:
 		_close_emote_menu()
 		get_viewport().set_input_as_handled()
+	elif _search_bar.visible:
+		_hide_search()
+		get_viewport().set_input_as_handled()
+
+
+## Start a reply to a message. The bar above the box shows the quoted text.
+func start_reply(msg: Dictionary) -> void:
+	_reply = {
+		"mid": String(msg.get("mid", "")),
+		"author": String(msg.get("author", "")),
+		"text": _excerpt(String(msg.get("text", ""))),
+		"file": String(msg.get("file_name", "")),
+	}
+	_reply_bar.visible = true
+	_reply_label.text = "Replying to %s" % _reply["author"]
+	_reply_preview.text = String(_reply["text"]) if String(_reply["text"]) != "" else String(_reply["file"])
+	_input.grab_focus()
+
+
+func _cancel_reply() -> void:
+	_reply = {}
+	if _reply_bar != null:
+		_reply_bar.visible = false
+
+
+func _excerpt(text: String) -> String:
+	var clean := text.strip_edges()
+	if clean.length() > 120:
+		clean = clean.substr(0, 120) + "..."
+	return clean
+
+
+## The quote above a message that answers an older one.
+func _reply_block(info: Dictionary) -> Control:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var line := ColorRect.new()
+	line.color = Style.FAINT
+	line.custom_minimum_size = Vector2(2, 0)
+	line.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(line)
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 0)
+	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	v.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(v)
+	v.add_child(Style.label(String(info.get("author", "")), 12, Style.TEXT_BRIGHT, true))
+	var text := String(info.get("text", ""))
+	if text == "":
+		text = String(info.get("file", ""))
+	v.add_child(Style.label(text, 12, Style.MUTED, false, true))
+	return row
+
+
+## A right click on a message opens the small menu.
+func _on_message_input(event: InputEvent, msg: Dictionary) -> void:
+	if not (event is InputEventMouseButton) or not event.pressed:
+		return
+	if event.button_index != MOUSE_BUTTON_RIGHT:
+		return
+	_open_message_menu(msg)
+	accept_event()
+
+
+func _open_message_menu(msg: Dictionary) -> void:
+	_close_emote_menu()
+	_menu_target = msg
+	_msg_menu.set_can_delete(bool(msg.get("self", false)) and String(msg.get("mid", "")) != "")
+	_msg_menu.size = _msg_menu.get_combined_minimum_size()
+	_msg_menu.visible = true
+	var mouse := get_local_mouse_position()
+	var limit := Vector2(size.x - _msg_menu.size.x - 8.0, size.y - _msg_menu.size.y - 8.0)
+	_msg_menu.position = Vector2(
+		clampf(mouse.x, 8.0, maxf(8.0, limit.x)),
+		clampf(mouse.y, 8.0, maxf(8.0, limit.y))
+	)
+	_emote_catcher.visible = true
+
+
+func _on_menu_reply() -> void:
+	var msg := _menu_target
+	_close_message_menu()
+	start_reply(msg)
+
+
+func _on_menu_copy() -> void:
+	var text := copy_text_for(_menu_target)
+	_close_message_menu()
+	if text == "":
+		return
+	DisplayServer.clipboard_set(text)
+	set_transfer_text("Copied to the clipboard.")
+
+
+## The text that the copy item puts on the clipboard.
+func copy_text_for(msg: Dictionary) -> String:
+	var text := String(msg.get("text", ""))
+	if text == "":
+		text = String(msg.get("file_name", ""))
+	return text
+
+
+func _on_menu_delete() -> void:
+	var mid := String(_menu_target.get("mid", ""))
+	_close_message_menu()
+	if mid != "":
+		message_delete_requested.emit(mid)
+
+
+## Take a deleted message off the screen.
+func remove_message(mid: String) -> void:
+	if mid == "":
+		return
+	for i in range(_messages.size() - 1, -1, -1):
+		if String(_messages[i].get("mid", "")) == mid:
+			_messages.remove_at(i)
+	if String(_reply.get("mid", "")) == mid:
+		_cancel_reply()
+	_render()
 
 
 func _scroll_to_bottom() -> void:

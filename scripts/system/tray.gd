@@ -67,6 +67,8 @@ except Exception:
 
 var _pid := -1
 var _active := false
+var _indicator: StatusIndicator
+var _menu: PopupMenu
 var _cmd_path := ""
 var _ready_path := ""
 var _icon_path := ""
@@ -77,6 +79,9 @@ var _tick := 0.0
 
 
 func _ready() -> void:
+	# Windows has a tray of its own inside the app.
+	if OS.get_name() == "Windows" and _start_indicator():
+		return
 	if OS.get_name() != "Linux":
 		return
 	_cmd_path = _user_path("tray_cmd")
@@ -93,12 +98,50 @@ func _ready() -> void:
 		_pid = -1
 
 
+## The Windows tray: an icon with a tooltip and a small menu.
+func _start_indicator() -> bool:
+	if not DisplayServer.has_feature(DisplayServer.FEATURE_STATUS_INDICATOR):
+		return false
+	var tex := load(ICON_PATH) as Texture2D
+	if tex == null:
+		return false
+	_menu = PopupMenu.new()
+	_menu.add_item("Restore " + AppInfo.NAME, 0)
+	_menu.add_item("Quit", 1)
+	_menu.id_pressed.connect(_on_menu_id)
+	add_child(_menu)
+	_indicator = StatusIndicator.new()
+	_indicator.icon = tex
+	_indicator.tooltip = "%s %s" % [AppInfo.NAME, AppInfo.VERSION]
+	_indicator.pressed.connect(_on_indicator_pressed)
+	add_child(_indicator)
+	# The menu shows on a right click. A left click asks to restore.
+	_indicator.menu = _indicator.get_path_to(_menu)
+	_active = true
+	return true
+
+
+func _on_indicator_pressed(button: int, _position: Vector2i) -> void:
+	if button == MOUSE_BUTTON_LEFT:
+		restore_requested.emit()
+
+
+func _on_menu_id(id: int) -> void:
+	if id == 0:
+		restore_requested.emit()
+	elif id == 1:
+		quit_requested.emit()
+
+
 func is_active() -> bool:
 	return _active
 
 
 ## Change the text the tray shows when the mouse rests on the icon.
 func set_info(text: String) -> void:
+	if _indicator != null:
+		_indicator.tooltip = text
+		return
 	if _info_path == "":
 		return
 	var f := FileAccess.open(_info_path, FileAccess.WRITE)
@@ -165,5 +208,7 @@ func _user_path(file_name: String) -> String:
 
 
 func _exit_tree() -> void:
+	if _indicator != null:
+		_indicator.visible = false
 	_stop_helper()
 	_clean_files()

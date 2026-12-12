@@ -1,7 +1,7 @@
 # Tawaki
 
 A small chat app for two people on the same network. No account, no server, no cost.
-The look follows Discord. Made with Godot 4.8.
+Made with Godot 4.8.
 
 Download the newest version from the [releases page](https://github.com/EpicxChip/Tawaki/releases).
 
@@ -45,13 +45,31 @@ Both people need the same version.
 
 ## Calls
 
-Press **Call** in the chat header to ring the other person. Both computers need a
-microphone, and the app asks the system for it on the first call. Use
+Press the phone icon in the chat header to ring the other person. Both computers
+need a microphone, and the app asks the system for it on the first call. Use
 headphones if you can, because the app removes no echo.
 
 A bar above the chat shows both people in the call. The picture of the person who
-talks gets a green ring. **Mute**, **Deafen** and **End** sit on the right.
-**Deafen** stops the other voice and your own microphone.
+talks gets a green ring. On the right sit a microphone, a headset and a red
+phone. The microphone mutes you, the headset deafens you, and the red phone ends
+the call. A hover tip names each one. **Deafen** stops the other voice and your
+own microphone. A crossed out picture on the button shows that mute or deafen
+is on.
+
+In **Settings** you can turn on **Push to talk**. Then your microphone is open
+only while you hold **Ctrl+Space**, or the **Talk** button in the call bar.
+Click **Ctrl+Space** next to the check box and press another key to change the
+talk key. A mouse button also works, for example a side button on the mouse.
+**Esc** cancels the change. The same tab has **Cut background noise**,
+which stops quiet room sounds.
+
+When the link drops, a red strip at the top of the chat says so. The app tries
+the last address again for about two minutes, then a green **Reconnected** strip
+shows that the link is back.
+
+A call that comes in while the window is hidden or in the background also shows
+a desktop box: **Incoming call**, with the name of the person. On Linux, a click
+on the box opens the app on that chat, where you can answer.
 
 Both people need the same version for calls.
 
@@ -71,6 +89,40 @@ Allow these ports on both computers:
 
 If port 7777 is busy, the app takes the next free port and shows the number.
 Both computers must be on the same network, such as the same Wi-Fi.
+
+## Message actions
+
+Right-click a message to open a small menu:
+
+- **Reply** quotes the message above your new one. Press the **X** in the bar
+  above the message box to cancel the reply.
+- **Copy text** puts the message text on the clipboard. For a file, it copies
+  the file name.
+- **Delete** removes your own message here and on the other computer. You
+  cannot delete the messages of the other person.
+
+## Saved chats
+
+After a restart, the app shows your old chats in the list. They stay offline
+until the other person connects again. You can open them, read them, search
+them and delete messages in them. You cannot send a message until the other
+person is online. The trash button in the chat header removes a whole chat from
+the disk.
+
+## Search and new messages
+
+Press the magnifier in the chat header to search the open conversation. The
+search shows only the messages that match, and the number of results.
+
+A new message plays a short chime when the window is hidden or another chat is
+open. When the window is hidden or in the background, a new message also shows
+a desktop notification with the name and the text. On Linux, a click on the box
+opens the app on that chat. The number of unread
+messages shows in the title bar, in the window title, and in the tray tooltip.
+**Close** keeps the app in the tray.
+
+The app must run to get a message. In the tray it keeps the link open and can
+show notifications.
 
 ## Updates
 
