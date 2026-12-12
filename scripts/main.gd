@@ -3,6 +3,7 @@ extends Control
 ## Builds the chat layout and connects it to the network client.
 
 var client: ChatClient
+var calls: CallManager
 var _lan: LanDiscovery
 var _rail: NavRail
 var _sidebar: ConversationList
@@ -10,6 +11,8 @@ var _chat: ChatView
 var _dialog: ConnectDialog
 var _confirm: ConfirmDialog
 var _customize: CustomizeDialog
+var _settings: SettingsDialog
+var _update_panel: UpdatePanel
 var _title_bar: TitleBar
 var _updates: UpdateChecker
 var _update_version := ""
@@ -34,6 +37,10 @@ func _ready() -> void:
 	client = ChatClient.new()
 	client.name = "ChatClient"
 	add_child(client)
+
+	calls = CallManager.new()
+	calls.name = "CallManager"
+	add_child(calls)
 
 	_lan = LanDiscovery.new()
 	_lan.name = "LanDiscovery"
@@ -121,9 +128,18 @@ func _build() -> void:
 	_customize = CustomizeDialog.new()
 	add_child(_customize)
 
+	_settings = SettingsDialog.new()
+	add_child(_settings)
+	_settings.setup(calls)
+
+	_update_panel = UpdatePanel.new()
+	add_child(_update_panel)
+
 	_dialog.offset_top = TITLE_H
 	_confirm.offset_top = TITLE_H
 	_customize.offset_top = TITLE_H
+	_settings.offset_top = TITLE_H
+	_update_panel.offset_top = TITLE_H
 
 	_title_bar = TitleBar.new()
 	add_child(_title_bar)
@@ -139,7 +155,8 @@ func _build() -> void:
 
 func _connect_signals() -> void:
 	_rail.add_pressed.connect(_open_dialog)
-	_rail.customize_pressed.connect(_open_customize_dialog)
+	_rail.settings_pressed.connect(_settings.open)
+	_settings.profile_requested.connect(_on_settings_profile)
 	_sidebar.contact_selected.connect(_open_contact)
 	_chat.message_sent.connect(client.send)
 	_chat.connections_requested.connect(_open_dialog)
@@ -157,6 +174,19 @@ func _connect_signals() -> void:
 	client.peer_typing.connect(_on_peer_typing)
 	client.auto_status.connect(_on_auto_status)
 	client.conversation_updated.connect(_on_conversation_updated)
+	_chat.call_requested.connect(_start_call)
+	calls.state_changed.connect(_update_call_panel)
+	calls.incoming_changed.connect(_update_call_panel)
+	calls.talking_changed.connect(_on_call_talking)
+	calls.flags_changed.connect(_update_call_panel)
+	calls.ended.connect(_on_call_ended)
+	calls.error_reported.connect(_chat.set_transfer_text)
+	var panel := _chat.call_panel()
+	panel.accept_pressed.connect(calls.accept)
+	panel.decline_pressed.connect(calls.decline)
+	panel.end_pressed.connect(func() -> void: calls.end_call())
+	panel.mute_toggled.connect(calls.set_muted)
+	panel.deafen_toggled.connect(calls.set_deafened)
 	_chat.typing_changed.connect(client.send_typing)
 	_chat.file_picked.connect(_on_file_picked)
 	_chat.save_requested.connect(_on_save_requested)
@@ -290,11 +320,13 @@ func _on_update_pressed() -> void:
 		return
 	_title_bar.set_update_busy(true)
 	_title_bar.set_update_text("Downloading v%s ..." % _update_version)
+	_update_panel.open(_update_version, _updates.notes)
 	_updates.install()
 
 
 func _on_install_progress(received: int, total: int) -> void:
 	_title_bar.set_update_busy(true)
+	_update_panel.show_progress(received, total)
 	if total <= 0:
 		_title_bar.set_update_text("Downloading %d MB ..." % maxi(received / 1048576, 1))
 	else:
@@ -304,10 +336,16 @@ func _on_install_progress(received: int, total: int) -> void:
 func _on_install_failed(message: String) -> void:
 	_title_bar.set_update_busy(false)
 	_title_bar.set_update_text(message)
+	_update_panel.show_error(message)
 
 
 func _open_customize_dialog() -> void:
 	_customize.open(client.display_name, client.my_avatar_tex, client.my_color)
+
+
+func _on_settings_profile() -> void:
+	_settings.close_dialog()
+	_open_customize_dialog()
 
 
 func _on_profile_saved(person: String, image: Image, color: Color) -> void:
@@ -377,6 +415,10 @@ func _on_status_changed() -> void:
 
 func _on_contacts_changed() -> void:
 	_update_tray_info()
+	if calls != null and calls.state != CallManager.State.IDLE:
+		var other: Dictionary = client.contacts.get(calls.peer_id, {})
+		if not bool(other.get("online", false)):
+			calls.end_call("The call ended. The other person left.")
 	if not client.contacts.is_empty():
 		_sidebar.set_empty_text("")
 	_sidebar.show_contacts(client.contacts, client.active_id)
@@ -471,6 +513,50 @@ func _on_peer_typing(id: int, typing: bool) -> void:
 
 ## Show the reconnect loop in the sidebar, and in the connect window if open.
 ## A sent message changed, or a message that waited went out: redraw the chat.
+## A voice call starts from the open chat.
+func _start_call() -> void:
+	if client.active_id == 0 or not client.contacts.has(client.active_id):
+		return
+	var c: Dictionary = client.contacts[client.active_id]
+	var tint: Color = c.get("color", Avatar.color_for(String(c["name"])))
+	var err := calls.start_call(
+		client.active_id,
+		String(c["name"]),
+		tint,
+		c.get("avatar_tex"),
+		client.display_name,
+		client.my_color,
+		client.my_avatar_png
+	)
+	if err != "":
+		_chat.set_transfer_text(err)
+
+
+func _update_call_panel() -> void:
+	var panel := _chat.call_panel()
+	panel.set_self(client.my_avatar_tex, client.my_color)
+	match calls.state:
+		CallManager.State.IDLE:
+			panel.hide_panel()
+		CallManager.State.CALLING:
+			panel.show_calling(calls.peer_name, calls.peer_avatar, calls.peer_color, client.display_name)
+		CallManager.State.RINGING:
+			panel.show_incoming(calls.peer_name, calls.peer_avatar, calls.peer_color, client.display_name)
+		CallManager.State.ACTIVE:
+			panel.show_active(calls.peer_name, calls.peer_avatar, calls.peer_color, client.display_name)
+	panel.set_flags(calls.muted, calls.deafened)
+	panel.set_talking(calls.self_talking, calls.peer_talking)
+
+
+func _on_call_talking(peer_talking: bool, self_talking: bool) -> void:
+	_chat.call_panel().set_talking(self_talking, peer_talking)
+
+
+func _on_call_ended(reason: String) -> void:
+	_chat.call_panel().hide_panel()
+	_chat.set_transfer_text(reason)
+
+
 func _on_conversation_updated(id: int) -> void:
 	if id == client.active_id:
 		_open_contact(id)

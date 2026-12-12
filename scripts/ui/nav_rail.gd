@@ -4,7 +4,7 @@ extends PanelContainer
 ## Narrow column on the far left: app mark, add connection, settings.
 
 signal add_pressed
-signal customize_pressed
+signal settings_pressed
 
 const WIDTH := 72
 
@@ -58,14 +58,14 @@ func _init() -> void:
 	var gear := Button.new()
 	gear.custom_minimum_size = Vector2(40, 40)
 	gear.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	gear.tooltip_text = "Customize profile"
+	gear.tooltip_text = "Settings"
 	gear.focus_mode = Control.FOCUS_NONE
 	gear.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	gear.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
 	gear.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 6))
 	gear.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 6))
 	gear.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	gear.pressed.connect(func() -> void: customize_pressed.emit())
+	gear.pressed.connect(func() -> void: settings_pressed.emit())
 	var gear_icon := Icon.make(Icon.Kind.GEAR, Style.MUTED, 20.0)
 	gear_icon.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	gear.add_child(gear_icon)

@@ -43,6 +43,25 @@ app file in that folder.
 
 Both people need the same version.
 
+## Calls
+
+Press **Call** in the chat header to ring the other person. Both computers need a
+microphone, and the app asks the system for it on the first call. Use
+headphones if you can, because the app removes no echo.
+
+A bar above the chat shows both people in the call. The picture of the person who
+talks gets a green ring. **Mute**, **Deafen** and **End** sit on the right.
+**Deafen** stops the other voice and your own microphone.
+
+Both people need the same version for calls.
+
+The cogwheel at the bottom left opens **Settings**. There you can pick the input
+and output device, move the input and output volume, and test the microphone
+with a live level bar. **Test microphone** plays your own voice back. In a call
+it deafens you until you stop the test, so the two voices do not mix. Use
+headphones, or the speakers will feed the microphone. The voice choices are
+saved on this computer only.
+
 ## Firewall
 
 Allow these ports on both computers:
@@ -56,8 +75,10 @@ Both computers must be on the same network, such as the same Wi-Fi.
 ## Updates
 
 A file build checks GitHub once at start, then every 30 minutes. When a newer
-release exists, an **Update** button appears in the title bar. On Linux the
-app replaces its own file; inside an AppImage it replaces the AppImage.
+release exists, an **Update** button appears in the title bar. Press it to see
+the release notes from GitHub and the download progress. **Hide** closes the
+window; the download continues. On Linux the app replaces its own file; inside
+an AppImage it replaces the AppImage.
 
 ## Build from source
 

@@ -18,6 +18,8 @@ const FIRST_DELAY := 10.0
 var auto := true
 
 var latest_version := ""
+## The release text from GitHub, shown in the update window.
+var notes := ""
 var _url := ""
 var _size := 0
 var _http: HTTPRequest
@@ -97,6 +99,7 @@ func _on_request_done(result: int, code: int, _headers: PackedStringArray, body:
 	if typeof(data) != TYPE_DICTIONARY:
 		check_failed.emit("GitHub sent a reply the app cannot read.")
 		return
+	notes = String(data.get("body", ""))
 	var version := String(data.get("tag_name", "")).trim_prefix("v")
 	if version == "" or not is_newer(version, AppInfo.VERSION):
 		return

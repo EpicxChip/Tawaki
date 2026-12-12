@@ -7,6 +7,7 @@ signal message_sent(text: String)
 signal connections_requested
 signal delete_requested
 signal typing_changed(has_text: bool)
+signal call_requested
 signal file_picked(path: String)
 signal save_requested(msg: Dictionary)
 
@@ -39,6 +40,7 @@ var _typing_guard := false
 var _peer_typing := false
 var _transfer: Label
 var _file_dialog: FileDialog
+var _call_panel: CallPanel
 
 
 func _init() -> void:
@@ -48,6 +50,11 @@ func _init() -> void:
 	var root := VBoxContainer.new()
 	root.add_theme_constant_override("separation", 0)
 	add_child(root)
+
+	# The call bar stays outside the chat body, so a call can be answered
+	# also when no conversation is open.
+	_call_panel = CallPanel.new()
+	root.add_child(_call_panel)
 
 	_body = VBoxContainer.new()
 	_body.add_theme_constant_override("separation", 0)
@@ -214,6 +221,12 @@ func _build_header() -> Control:
 	_state.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	h.add_child(_state)
 	h.add_child(Style.spacer(true))
+
+	var call_button := Style.text_button("Call")
+	call_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	call_button.tooltip_text = "Start a voice call"
+	call_button.pressed.connect(func() -> void: call_requested.emit())
+	h.add_child(call_button)
 
 	var delete := Button.new()
 	delete.custom_minimum_size = Vector2(32, 32)
@@ -504,6 +517,11 @@ func _message_row(msg: Dictionary, grouped: bool) -> Control:
 
 
 ## Text under the message box, such as "Sending picture.png ... 40%".
+## The bar above the chat. main.gd fills it during a call.
+func call_panel() -> CallPanel:
+	return _call_panel
+
+
 func set_transfer_text(text: String) -> void:
 	if _transfer == null:
 		return
