@@ -1,0 +1,108 @@
+class_name TitleBar
+extends PanelContainer
+
+## Custom title bar for the window. It drags the window and holds the window buttons.
+
+signal minimize_pressed
+signal maximize_pressed
+signal close_pressed
+
+const HEIGHT := 36
+const BUTTON := 26
+
+
+class Glyph extends Control:
+	enum Kind { MINIMIZE, MAXIMIZE, CLOSE }
+	var kind := Kind.MINIMIZE
+	var color := Color.WHITE
+
+	func _init(icon_kind: int, icon_color: Color) -> void:
+		kind = icon_kind
+		color = icon_color
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _draw() -> void:
+		var c := size * 0.5
+		match kind:
+			Kind.MINIMIZE:
+				draw_line(c + Vector2(-4, 0), c + Vector2(4, 0), color, 1.5, true)
+			Kind.MAXIMIZE:
+				draw_rect(Rect2(c + Vector2(-3.5, -3.5), Vector2(7, 7)), color, false, 1.5, true)
+			Kind.CLOSE:
+				draw_line(c + Vector2(-3.5, -3.5), c + Vector2(3.5, 3.5), color, 1.5, true)
+				draw_line(c + Vector2(3.5, -3.5), c + Vector2(-3.5, 3.5), color, 1.5, true)
+
+
+func _init() -> void:
+	custom_minimum_size = Vector2(0, HEIGHT)
+	add_theme_stylebox_override("panel", Style.box(Style.RAIL))
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	row.gui_input.connect(_on_row_input)
+	add_child(row)
+
+	var lead := Control.new()
+	lead.custom_minimum_size = Vector2(8, 0)
+	lead.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(lead)
+
+	var mark := PanelContainer.new()
+	mark.custom_minimum_size = Vector2(18, 18)
+	mark.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	mark.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	mark.add_theme_stylebox_override("panel", Style.box(Style.ACCENT, 4))
+	mark.add_child(Icon.make(Icon.Kind.PENGUIN, Color.WHITE, 13.0))
+	row.add_child(mark)
+
+	var name_label := Style.label(AppInfo.NAME, 13, Style.TEXT_BRIGHT, true)
+	name_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(name_label)
+
+	row.add_child(Style.spacer(true))
+
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 2)
+	row.add_child(buttons)
+
+	var minimize := _window_button(Glyph.Kind.MINIMIZE, "Minimize", Color(1, 1, 1, 0.12))
+	minimize.pressed.connect(func() -> void: minimize_pressed.emit())
+	buttons.add_child(minimize)
+
+	var maximize := _window_button(Glyph.Kind.MAXIMIZE, "Maximize", Color(1, 1, 1, 0.12))
+	maximize.pressed.connect(func() -> void: maximize_pressed.emit())
+	buttons.add_child(maximize)
+
+	var close := _window_button(Glyph.Kind.CLOSE, "Close to tray", Style.RED, Color("#b32d31"))
+	close.pressed.connect(func() -> void: close_pressed.emit())
+	buttons.add_child(close)
+
+	var tail := Control.new()
+	tail.custom_minimum_size = Vector2(8, 0)
+	tail.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(tail)
+
+
+func _window_button(glyph_kind: int, tooltip: String, hover: Color, pressed: Color = Color(1, 1, 1, 0.18)) -> Button:
+	var b := Button.new()
+	b.custom_minimum_size = Vector2(BUTTON, BUTTON)
+	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	b.tooltip_text = tooltip
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_stylebox_override("normal", Style.box(Color(0, 0, 0, 0), 5))
+	b.add_theme_stylebox_override("hover", Style.box(hover, 5))
+	b.add_theme_stylebox_override("pressed", Style.box(pressed, 5))
+	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	var g := Glyph.new(glyph_kind, Style.MUTED)
+	g.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	b.add_child(g)
+	b.mouse_entered.connect(func() -> void: g.color = Color.WHITE)
+	b.mouse_exited.connect(func() -> void: g.color = Style.MUTED)
+	return b
+
+
+## A press on the empty part of the bar moves the window.
+func _on_row_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		DisplayServer.window_start_drag()
+		accept_event()
