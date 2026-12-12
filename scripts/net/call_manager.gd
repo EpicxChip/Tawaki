@@ -20,8 +20,8 @@ const FRAME_MS := 20
 const SAMPLES := RATE * FRAME_MS / 1000
 const RING_TIMEOUT := 45.0
 const CAPTURE_BUS := "Tawaki Voice"
-## A voice this loud counts as speaking.
-const TALK_LEVEL := 0.02
+## A voice this loud counts as speaking. Quiet words still show the ring.
+const TALK_LEVEL := 0.006
 ## Keep the talking border this long after the last loud piece.
 const TALK_HOLD := 0.35
 ## A piece quieter than this counts as room noise when the gate is on.
@@ -292,10 +292,12 @@ func _begin() -> void:
 	_seconds = 0.0
 	_ring.stop()
 	_start_audio()
+	_ring.connected_sound()
 	state_changed.emit()
 
 
 func _finish(reason: String) -> void:
+	var was_active := state == State.ACTIVE
 	state = State.IDLE
 	call_id = ""
 	peer_id = 0
@@ -312,6 +314,8 @@ func _finish(reason: String) -> void:
 	_gate_hold = 0.0
 	_ring.stop()
 	_stop_audio()
+	if was_active:
+		_ring.ended_sound()
 	state_changed.emit()
 	ended.emit(reason)
 

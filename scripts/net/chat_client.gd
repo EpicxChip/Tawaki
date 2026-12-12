@@ -27,6 +27,8 @@ const DEFAULT_PORT := 7777
 const MAX_CLIENTS := 8
 const HOST_ID := 1
 const SETTINGS_PATH := "user://settings.cfg"
+## The people the user let into Direct Messages.
+const ACCEPTED_PATH := "user://accepted.cfg"
 const AVATAR_PATH := "user://avatar.png"
 const AVATAR_SIZE := 128
 ## A peer who stops typing is cleared after this long.
@@ -80,13 +82,29 @@ var _typing_until: Dictionary = {}
 ## transfer id -> parts of a file that is still arriving.
 var _transfers: Dictionary = {}
 var history := ChatHistory.new()
+## The key pair of this app. The public key is a friend code.
+var identity := Identity.new()
+## The people the user trusts.
+var friends := Friends.new()
+## Opens the port on the router, so friends on the internet can join.
+var upnp := UpnpPort.new()
+## Public address from the router, such as "81.2.3.4:7777", or "".
+var public_address := ""
+## Why the router did not open the port, for the connect window.
+var upnp_text := ""
 
 ## id -> {"name": String, "online": bool, "unread": int, "messages": Array}
 var contacts: Dictionary = {}
+## User id -> true for a person the user let into Direct Messages.
+var accepted: Dictionary = {}
 
 
 func _ready() -> void:
+	upnp.finished.connect(_on_upnp_done)
 	_load_settings()
+	_load_accepted()
+	friends.load_from_disk()
+	identity.load_or_make()
 	if display_name == "":
 		display_name = _os_name()
 	if user_id == "":
@@ -129,6 +147,8 @@ func start_host(p_port: int) -> String:
 			continue
 		multiplayer.multiplayer_peer = peer
 		mode = Mode.HOSTING
+		# Ask the router to open this port for friends on the internet.
+		upnp.open(try_port)
 		port = try_port
 		_save_settings()
 		status_changed.emit()
@@ -137,6 +157,7 @@ func start_host(p_port: int) -> String:
 
 
 func join(address: String, p_port: int, keep_contacts := false) -> String:
+	upnp.close()
 	_close_peer()
 	if not keep_contacts:
 		_reset_contacts()
@@ -165,6 +186,18 @@ func disconnect_all() -> void:
 	status_changed.emit()
 
 
+## The router answered. Keep the address or the reason for the connect window.
+func _on_upnp_done(result: Dictionary) -> void:
+	public_address = String(result.get("address", ""))
+	upnp_text = "" if bool(result.get("ok", false)) else String(result.get("text", ""))
+	status_changed.emit()
+
+
+## Close the router port when the app quits.
+func _exit_tree() -> void:
+	upnp.close()
+
+
 ## Stop a running reconnect loop, for example when the user acts.
 func stop_auto() -> void:
 	cancel_auto_reconnect()
@@ -176,6 +209,9 @@ func send(text: String, reply: Dictionary = {}) -> void:
 	if text == "" or active_id == 0 or not contacts.has(active_id):
 		return
 	var c: Dictionary = contacts[active_id]
+	# A reply is a yes to a message request, as in Discord.
+	if bool(c.get("request", false)):
+		accept_request(active_id)
 	var stamp := _stamp()
 	var msg := {
 		"self": true,
@@ -317,6 +353,19 @@ func _apply_hello(id: int, info: Dictionary) -> void:
 		c["color"] = peer_color
 	if peer_uid != "":
 		c["uid"] = peer_uid
+		# The other app keeps its id across restarts, but gets a new peer
+		# number. Drop the row it left behind, so one chat does not show twice.
+		if _drop_stale_uid(id, peer_uid):
+			was_saved = true
+	# A friend is a key that the user saved and that signed this hello.
+	var pub := String(info.get("pub", ""))
+	var sig: PackedByteArray = info.get("sig", PackedByteArray())
+	if pub != "" and Identity.check(pub, Identity.payload(peer_uid, peer_name), sig):
+		c["pub"] = pub
+		c["finger"] = Identity.fingerprint(pub)
+		c["friend"] = friends.has(c["finger"])
+		if bool(c["friend"]):
+			friends.remember(c["finger"], String(c["name"]))
 	if not peer_avatar.is_empty():
 		_set_contact_avatar(id, peer_avatar)
 	if String(c["history_key"]) == "":
@@ -331,6 +380,7 @@ func _apply_hello(id: int, info: Dictionary) -> void:
 				c["messages"].append_array(existing)
 	var hkey := String(c["history_key"])
 	was_saved = _drop_saved_for(hkey, String(c.get("uid", "")), String(c.get("ip", "")), id)
+	c["request"] = _is_request(c)
 	history.set_name(hkey, String(c["name"]))
 	if not c.get("greeted", false):
 		c["greeted"] = true
@@ -673,12 +723,11 @@ func _process(_delta: float) -> void:
 func _on_peer_connected(id: int) -> void:
 	if mode != Mode.HOSTING:
 		return
-	# A new peer can land on the number of a peer that left. Drop the old
-	# entry, so the new person never sees the messages of the old one.
+	# A new peer can land on the number of a peer that left. Move the old
+	# chat to a saved row, so the new person never sees the messages of the
+	# old one, and the old chat stays in the list.
 	if contacts.has(id):
-		contacts.erase(id)
-		if active_id == id:
-			active_id = 0
+		_park_contact(id)
 	var c := _ensure_contact(id, "Guest", _peer_ip(id))
 	c["online"] = true
 	_send_hello(id)
@@ -688,19 +737,25 @@ func _on_peer_connected(id: int) -> void:
 ## Send both hello shapes: the old one for 0.2.x builds and the new one.
 ## A build that does not know one of them prints an error, but the other works.
 func _send_hello(id: int = 0) -> void:
+	# Send to one peer at a time. A broadcast could reach every chat on a
+	# host, so the app never uses one for chat data.
+	if id == 0:
+		for peer in multiplayer.get_peers():
+			_send_hello(int(peer))
+		return
 	var info := {
-		"v": 2,
+		"v": 3,
 		"name": display_name,
 		"uid": user_id,
 		"avatar": my_avatar_png,
 		"color": my_color,
+		# The public key and its signature, so the other app can check
+		# that this hello really comes from the owner of the friend code.
+		"pub": identity.public_pem,
+		"sig": identity.sign_text(Identity.payload(user_id, display_name)),
 	}
-	if id == 0:
-		_rpc_hello.rpc(display_name, user_id, my_avatar_png, my_color)
-		_rpc_hello_v2.rpc(info)
-	else:
-		_rpc_hello.rpc_id(id, display_name, user_id, my_avatar_png, my_color)
-		_rpc_hello_v2.rpc_id(id, info)
+	_rpc_hello.rpc_id(id, display_name, user_id, my_avatar_png, my_color)
+	_rpc_hello_v2.rpc_id(id, info)
 
 
 func _on_peer_disconnected(id: int) -> void:
@@ -821,7 +876,11 @@ func _ensure_contact(id: int, fallback_name := "", ip := "") -> Dictionary:
 			"color": Avatar.color_for(person),
 			"ip": ip,
 			"uid": "",
+			"pub": "",
+			"finger": "",
+			"friend": false,
 			"history_key": "",
+			"request": false,
 			"online": true,
 			"unread": 0,
 			"typing": false,
@@ -845,7 +904,8 @@ func set_avatar(image: Image) -> String:
 		return "Could not save the picture."
 	avatar_changed.emit()
 	if mode != Mode.OFFLINE and multiplayer.multiplayer_peer != null:
-		_rpc_avatar.rpc(my_avatar_png)
+		for peer in multiplayer.get_peers():
+			_rpc_avatar.rpc_id(int(peer), my_avatar_png)
 	return ""
 
 
@@ -892,6 +952,11 @@ func delete_conversation(id: int) -> void:
 		return
 	var c: Dictionary = contacts[id]
 	history.remove_conversation(String(c.get("history_key", "")), String(c.get("ip", "")), String(c.get("uid", "")))
+	# A deleted chat is new again, so the next message is a request.
+	var gone_uid := String(c.get("uid", ""))
+	if gone_uid != "" and accepted.has(gone_uid):
+		accepted.erase(gone_uid)
+		_save_accepted()
 	# Pictures of this chat are no longer needed on this computer.
 	for msg in c["messages"]:
 		var media := String(msg.get("image_path", ""))
@@ -910,6 +975,67 @@ func delete_conversation(id: int) -> void:
 	status_changed.emit()
 
 
+## A new person who came to this app is a message request until the user
+## says yes. A person you joined yourself is never a request, and a chat with
+## saved messages is not new.
+func _is_request(c: Dictionary) -> bool:
+	if bool(c.get("friend", false)):
+		return false
+	if mode != Mode.HOSTING:
+		return false
+	var uid := String(c.get("uid", ""))
+	if uid == "" or accepted.has(uid):
+		return false
+	return (c.get("messages", []) as Array).is_empty()
+
+
+## Check the friend list against the open chats again, for example after
+## the user adds or removes a friend code.
+func refresh_friends() -> void:
+	var changed := false
+	for id in contacts:
+		var c: Dictionary = contacts[id]
+		var finger := String(c.get("finger", ""))
+		var was := bool(c.get("friend", false))
+		var now := finger != "" and friends.has(finger)
+		if now != was:
+			c["friend"] = now
+			changed = true
+	if changed:
+		contacts_changed.emit()
+
+
+## Move a message request into Direct Messages, and remember the yes.
+func accept_request(id: int) -> void:
+	if not contacts.has(id):
+		return
+	var c: Dictionary = contacts[id]
+	if not bool(c.get("request", false)):
+		return
+	c["request"] = false
+	var uid := String(c.get("uid", ""))
+	if uid != "":
+		accepted[uid] = true
+		_save_accepted()
+	contacts_changed.emit()
+
+
+func _load_accepted() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(ACCEPTED_PATH) != OK:
+		return
+	var list = cfg.get_value("requests", "accepted", [])
+	if list is Array:
+		for uid in list:
+			accepted[String(uid)] = true
+
+
+func _save_accepted() -> void:
+	var cfg := ConfigFile.new()
+	cfg.set_value("requests", "accepted", accepted.keys())
+	cfg.save(ACCEPTED_PATH)
+
+
 func _stored_messages(key: String, ip: String) -> Array:
 	var messages := history.messages_for(key)
 	if messages.is_empty() and ip != "" and ip != key:
@@ -917,6 +1043,21 @@ func _stored_messages(key: String, ip: String) -> Array:
 			history.move_conversation(ip, key)
 			messages = history.messages_for(key)
 	return messages
+
+
+## Give a chat its own saved row, so a new peer can take the old number.
+## The row has a negative number, as the rows from the disk have.
+func _park_contact(id: int) -> void:
+	var c: Dictionary = contacts[id]
+	contacts.erase(id)
+	if active_id == id:
+		active_id = 0
+	c["online"] = false
+	c["typing"] = false
+	var slot := -1
+	while contacts.has(slot):
+		slot -= 1
+	contacts[slot] = c
 
 
 func _reset_contacts() -> void:
@@ -955,7 +1096,11 @@ func load_saved_conversations() -> void:
 			"color": Avatar.color_for(person),
 			"ip": "",
 			"uid": "",
+			"pub": "",
+			"finger": "",
+			"friend": false,
 			"history_key": k,
+			"request": false,
 			"online": false,
 			"unread": 0,
 			"typing": false,
@@ -975,6 +1120,25 @@ func load_saved_conversations() -> void:
 			c["ip"] = String(item.get("ip", ""))
 		contacts[next_id] = c
 		next_id -= 1
+
+
+## A person who restarted the app has the same id but a new peer number.
+## Remove the old row of that person, so the list shows one chat.
+## True when the open chat moved to the new row, so the screen must draw again.
+func _drop_stale_uid(keep_id: int, uid: String) -> bool:
+	if uid == "":
+		return false
+	var moved := false
+	for other in contacts.keys():
+		if int(other) == keep_id:
+			continue
+		if String(contacts[other].get("uid", "")) != uid:
+			continue
+		if active_id == int(other):
+			active_id = keep_id
+			moved = true
+		contacts.erase(other)
+	return moved
 
 
 ## Drop the saved copy of a chat when the real person comes online.

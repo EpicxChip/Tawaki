@@ -4,6 +4,7 @@ extends PanelContainer
 ## Narrow column on the far left: app mark, add connection, settings.
 
 signal add_pressed
+signal friends_pressed
 signal settings_pressed
 
 const WIDTH := 72
@@ -49,6 +50,24 @@ func _init() -> void:
 	add_icon.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add.add_child(add_icon)
 	v.add_child(add)
+
+	var people_icon := Icon.make(Icon.Kind.PEOPLE, Style.MUTED, 24.0)
+	var people := Button.new()
+	people.custom_minimum_size = Vector2(48, 40)
+	people.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	people.tooltip_text = "Friends and your friend code"
+	people.focus_mode = Control.FOCUS_NONE
+	people.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	people.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	people.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 6))
+	people.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 6))
+	people.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	people.mouse_entered.connect(func() -> void: people_icon.color = Color.WHITE)
+	people.mouse_exited.connect(func() -> void: people_icon.color = Style.MUTED)
+	people.pressed.connect(func() -> void: friends_pressed.emit())
+	people_icon.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	people.add_child(people_icon)
+	v.add_child(people)
 
 	var grow := Control.new()
 	grow.size_flags_vertical = Control.SIZE_EXPAND_FILL

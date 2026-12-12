@@ -1,18 +1,22 @@
 class_name UpdateChecker
 extends Node
 
-## Looks at the GitHub releases page for a newer version of the app. When the
-## user asks for it, this node downloads the new file and starts a small script
-## that swaps the file after the app quits, then opens the app again.
+## Looks at the GitHub releases page for a newer version of the app. It reads
+## the whole list of releases, so a small fix that comes after a large one is
+## not missed. When the user asks for it, this node downloads the new file and
+## starts a small script that swaps the file after the app quits, then opens
+## the app again.
 
 signal update_found(version: String, url: String)
 signal check_failed(message: String)
 signal install_progress(received: int, total: int)
 signal install_failed(message: String)
+## A message for the update window, when the app cannot install the file itself.
+signal install_note(message: String)
 
-const API_URL := "https://api.github.com/repos/" + AppInfo.REPO + "/releases/latest"
+const API_URL := "https://api.github.com/repos/" + AppInfo.REPO + "/releases?per_page=30"
 const CHECK_EVERY := 1800.0
-const FIRST_DELAY := 10.0
+const FIRST_DELAY := 2.0
 
 ## Turn this off to stop the periodic checks, for example in the editor.
 var auto := true
@@ -65,6 +69,13 @@ func check() -> void:
 func install() -> void:
 	if _url == "" or _busy:
 		return
+	# Android installs an APK with its own screen, so the app opens the file.
+	if OS.get_name() == "Android":
+		if OS.shell_open(_url) != OK:
+			install_failed.emit("Could not open the download page.")
+		else:
+			install_note.emit("The APK opens in your browser. Tap it to install the new version. Your chats stay.")
+		return
 	if OS.has_feature("editor"):
 		install_failed.emit("Run the app from its own file to update it.")
 		return
@@ -96,14 +107,17 @@ func _on_request_done(result: int, code: int, _headers: PackedStringArray, body:
 		check_failed.emit("Could not check for updates.")
 		return
 	var data = JSON.parse_string(body.get_string_from_utf8())
-	if typeof(data) != TYPE_DICTIONARY:
+	if typeof(data) != TYPE_ARRAY:
 		check_failed.emit("GitHub sent a reply the app cannot read.")
 		return
-	notes = String(data.get("body", ""))
-	var version := String(data.get("tag_name", "")).trim_prefix("v")
+	var newest := _newest(data)
+	if newest.is_empty():
+		return
+	notes = String(newest.get("body", ""))
+	var version := String(newest.get("tag_name", "")).trim_prefix("v")
 	if version == "" or not is_newer(version, AppInfo.VERSION):
 		return
-	var asset := _platform_asset(data)
+	var asset := _platform_asset(newest)
 	if asset.is_empty():
 		return
 	latest_version = version
@@ -148,20 +162,7 @@ func _make_script(exe: String, pid: int = -1) -> String:
 		pid = OS.get_process_id()
 	if OS.get_name() == "Windows":
 		var bat := dir + "/update.bat"
-		var lines := [
-			"@echo off",
-			":wait",
-			"tasklist /FI \"PID eq %d\" /NH 2>nul | find \"%d\" >nul" % [pid, pid],
-			"if not errorlevel 1 (",
-			"  timeout /t 1 /nobreak >nul",
-			"  goto wait",
-			")",
-			"copy /y \"%s\" \"%s\" >nul" % [_file, exe],
-			"start \"\" \"%s\"" % exe,
-			"del \"%%~f0\"",
-		]
-		lines.append("")
-		return bat if _write(bat, "\r\n".join(lines)) else ""
+		return bat if _write(bat, _windows_script()) else ""
 	var sh := dir + "/update.sh"
 	var text := "\n".join([
 		"#!/bin/sh",
@@ -175,12 +176,82 @@ func _make_script(exe: String, pid: int = -1) -> String:
 	return sh if _write(sh, text) else ""
 
 
+## The batch file for Windows. It waits for this app to quit, tries the copy
+## many times, and writes what happened to user://updates/update-log.txt.
+## The copy can fail while the old file is still in use.
+func _windows_script() -> String:
+	var dir := ProjectSettings.globalize_path("user://updates")
+	var exe := _app_path()
+	var folder := exe.get_base_dir()
+	var log := dir + "/update-log.txt"
+	var pid := OS.get_process_id()
+	var lines := [
+		"@echo off",
+		"setlocal",
+		"echo Tawaki update to v%s >> \"%s\"" % [latest_version, log],
+		":wait",
+		"tasklist /FI \"PID eq %d\" /NH 2>nul | find \"%d\" >nul" % [pid, pid],
+		"if not errorlevel 1 (",
+		"  ping -n 2 127.0.0.1 >nul",
+		"  goto wait",
+		")",
+		"set tries=0",
+		":copy",
+		"copy /y \"%s\" \"%s\" >> \"%s\" 2>&1" % [_file, exe, log],
+		"if not errorlevel 1 goto done",
+		"set /a tries+=1",
+		"if %tries% GEQ 30 goto failed",
+		"ping -n 2 127.0.0.1 >nul",
+		"goto copy",
+		":done",
+		"start \"\" /d \"%s\" \"%s\"" % [folder, exe],
+		"del \"%~f0\"",
+		"exit /b",
+		":failed",
+		"echo Copy failed. The app stays on the old file. >> \"%s\"" % log,
+		"start \"\" /d \"%s\" \"%s\"" % [folder, exe],
+		"del \"%~f0\"",
+		"",
+	]
+	return "\r\n".join(lines)
+
+
 func _write(path: String, text: String) -> bool:
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
 		return false
 	f.store_string(text)
 	f.close()
+	return true
+
+
+## The open release with the highest version number. The list is sorted by
+## date, not by version, so the app compares the numbers itself.
+func _newest(list: Array) -> Dictionary:
+	var best := {}
+	var best_version := ""
+	for item in list:
+		if typeof(item) != TYPE_DICTIONARY:
+			continue
+		if bool(item.get("draft", false)) or bool(item.get("prerelease", false)):
+			continue
+		var version := String(item.get("tag_name", "")).trim_prefix("v")
+		if not _is_version(version):
+			continue
+		if best_version == "" or is_newer(version, best_version):
+			best = item
+			best_version = version
+	return best
+
+
+## True for a tag such as "0.2.4". A word or a date is not a version.
+static func _is_version(text: String) -> bool:
+	var parts := text.split(".")
+	if parts.size() < 2:
+		return false
+	for part in parts:
+		if not part.is_valid_int():
+			return false
 	return true
 
 
@@ -192,6 +263,8 @@ func _platform_asset(data: Dictionary) -> Dictionary:
 		"Linux":
 			# Inside an AppImage the app file is the AppImage itself.
 			want = "Tawaki-linux-x86_64.AppImage" if OS.get_environment("APPIMAGE") != "" else "chat-app-linux.x86_64"
+		"Android":
+			want = "Tawaki-android.apk"
 	if want == "":
 		return {}
 	for item in data.get("assets", []):

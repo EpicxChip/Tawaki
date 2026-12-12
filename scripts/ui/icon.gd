@@ -3,7 +3,7 @@ extends Control
 
 ## Vector icons drawn in code so the project needs no icon assets.
 
-enum Kind { BUBBLE, PLUS, GEAR, SEND, TRASH, PENGUIN, SEARCH, PHONE, PHONE_END, MIC, MIC_OFF, HEADSET, HEADSET_OFF }
+enum Kind { BUBBLE, PLUS, GEAR, SEND, TRASH, PENGUIN, SEARCH, PHONE, PHONE_END, MIC, MIC_OFF, HEADSET, HEADSET_OFF, PEOPLE, ARROW_LEFT, MENU }
 
 const BEAK := Color("#f2a33c")
 const EYE := Color("#1e1f22")
@@ -122,6 +122,22 @@ func _draw_icon() -> void:
 		Kind.HEADSET_OFF:
 			_headset(color)
 			draw_line(_p(4.0, 4.0), _p(20.0, 20.0), color, _w * 1.3, true)
+		Kind.MENU:
+			for y in [7.0, 12.0, 17.0]:
+				draw_line(_p(5.0, y), _p(19.0, y), color, _w * 1.4, true)
+		Kind.ARROW_LEFT:
+			draw_polyline(
+				PackedVector2Array([_p(15.0, 5.0), _p(9.0, 12.0), _p(15.0, 19.0)]),
+				color,
+				_w * 1.4,
+				true
+			)
+		Kind.PEOPLE:
+			# Two heads with a shoulder under each.
+			draw_circle(_p(9.0, 8.6), 3.4 * _k, color)
+			draw_circle(_p(16.6, 9.6), 2.7 * _k, color)
+			draw_arc(_p(9.0, 18.4), 5.8 * _k, PI, TAU, 18, color, _w, true)
+			draw_arc(_p(17.0, 19.2), 4.3 * _k, PI, TAU, 16, color, _w, true)
 		Kind.TRASH:
 			draw_line(_p(4.0, 6.5), _p(20.0, 6.5), color, _w, true)
 			draw_polyline(

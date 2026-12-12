@@ -4,6 +4,8 @@ extends Control
 ## Your name and your profile picture, in one place.
 
 signal saved(person: String, image: Image, color: Color)
+## The window is gone, after Save or after a close.
+signal closed
 
 const DEFAULTS := [
 	"res://assets/avatars/cat.png",
@@ -26,6 +28,14 @@ var _picker: ColorPicker
 var _picker_popup: PopupPanel
 
 
+var _panel: PanelContainer
+
+
+## A narrow screen, such as a phone, keeps the window inside the screen.
+func fit(width: float) -> void:
+	_panel.custom_minimum_size.x = clampf(width - 24.0, 260.0, 460.0)
+
+
 func _init() -> void:
 	visible = false
 	mouse_filter = Control.MOUSE_FILTER_STOP
@@ -42,14 +52,14 @@ func _init() -> void:
 	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(center)
 
-	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(460, 0)
-	panel.add_theme_stylebox_override("panel", Style.box(Style.SIDEBAR, 10, 24, 20))
-	center.add_child(panel)
+	_panel = PanelContainer.new()
+	_panel.custom_minimum_size = Vector2(460, 0)
+	_panel.add_theme_stylebox_override("panel", Style.box(Style.SIDEBAR, 10, 24, 20))
+	center.add_child(_panel)
 
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 10)
-	panel.add_child(v)
+	_panel.add_child(v)
 
 	var head := HBoxContainer.new()
 	v.add_child(head)
@@ -176,6 +186,7 @@ func close_dialog() -> void:
 	_picker_popup.hide()
 	_pending = null
 	visible = false
+	closed.emit()
 
 
 func show_error(text: String) -> void:
@@ -347,6 +358,7 @@ func _on_save() -> void:
 	visible = false
 	_file.hide()
 	saved.emit(person, image, _color)
+	closed.emit()
 
 
 func _on_dim_input(event: InputEvent) -> void:

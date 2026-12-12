@@ -21,6 +21,14 @@ var _lan_hint: Label
 var _online := false
 
 
+var _panel: PanelContainer
+
+
+## A narrow screen, such as a phone, keeps the window inside the screen.
+func fit(width: float) -> void:
+	_panel.custom_minimum_size.x = clampf(width - 24.0, 260.0, 470.0)
+
+
 func _init() -> void:
 	visible = false
 	mouse_filter = Control.MOUSE_FILTER_STOP
@@ -37,14 +45,14 @@ func _init() -> void:
 	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(center)
 
-	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(470, 0)
-	panel.add_theme_stylebox_override("panel", Style.box(Style.SIDEBAR, 10, 24, 20))
-	center.add_child(panel)
+	_panel = PanelContainer.new()
+	_panel.custom_minimum_size = Vector2(470, 0)
+	_panel.add_theme_stylebox_override("panel", Style.box(Style.SIDEBAR, 10, 24, 20))
+	center.add_child(_panel)
 
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 10)
-	panel.add_child(v)
+	_panel.add_child(v)
 
 	var head := HBoxContainer.new()
 	v.add_child(head)

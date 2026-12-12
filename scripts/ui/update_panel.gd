@@ -11,6 +11,12 @@ var _sub: Label
 var _notes: Label
 var _status: Label
 var _bar: ProgressBar
+var _card: PanelContainer
+
+
+## A narrow screen, such as a phone, keeps the window inside the screen.
+func fit(width: float) -> void:
+	_card.custom_minimum_size.x = clampf(width - 24.0, 260.0, CARD_W)
 
 
 func _init() -> void:
@@ -29,17 +35,17 @@ func _init() -> void:
 	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(center)
 
-	var card := PanelContainer.new()
-	card.custom_minimum_size = Vector2(CARD_W, 0)
-	card.add_theme_stylebox_override("panel", Style.box(Style.SIDEBAR, 10))
-	center.add_child(card)
+	_card = PanelContainer.new()
+	_card.custom_minimum_size = Vector2(CARD_W, 0)
+	_card.add_theme_stylebox_override("panel", Style.box(Style.SIDEBAR, 10))
+	center.add_child(_card)
 
 	var pad := MarginContainer.new()
 	pad.add_theme_constant_override("margin_left", 20)
 	pad.add_theme_constant_override("margin_right", 20)
 	pad.add_theme_constant_override("margin_top", 18)
 	pad.add_theme_constant_override("margin_bottom", 18)
-	card.add_child(pad)
+	_card.add_child(pad)
 
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 10)
@@ -108,6 +114,14 @@ func show_progress(received: int, total: int) -> void:
 	else:
 		_bar.value = 100.0 * float(received) / float(total)
 		_status.text = "Downloading %s of %s ..." % [_mb(received), _mb(total)]
+
+
+## A message instead of the progress bar, such as the browser that opens the
+## APK on Android.
+func show_note(text: String) -> void:
+	_bar.value = 0.0
+	_status.text = text
+	_status.add_theme_color_override("font_color", Style.GREEN)
 
 
 func show_error(text: String) -> void:

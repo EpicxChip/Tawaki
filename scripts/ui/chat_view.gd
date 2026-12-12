@@ -9,6 +9,10 @@ signal connections_requested
 signal delete_requested
 signal typing_changed(has_text: bool)
 signal call_requested
+## The user let a message request into Direct Messages.
+signal request_accepted
+## The Back button on a phone: show the chat list again.
+signal back_requested
 signal file_picked(path: String)
 signal save_requested(msg: Dictionary)
 
@@ -18,6 +22,8 @@ var _list: VBoxContainer
 var _scroll: ScrollContainer
 var _title: Label
 var _state: Label
+var _accept: Button
+var _back: Button
 var _avatar: Avatar
 var _input: LineEdit
 var _send: Button
@@ -26,6 +32,8 @@ var _last_author := ""
 var _last_date := ""
 var _name := ""
 var _online := false
+## True for a verified friend, who gets a mark in the header.
+var _friend := false
 var _peer_avatar: Texture2D = null
 var _peer_color := Style.ACCENT
 var _self_color := Style.ACCENT
@@ -131,6 +139,8 @@ func show_empty() -> void:
 	_last_date = ""
 	_messages.clear()
 	_hide_search()
+	_friend = false
+	set_request(false)
 
 func show_conversation(display_name: String, messages: Array, online: bool, tint: Color, avatar_tex: Texture2D = null) -> void:
 	_close_emote_menu()
@@ -145,6 +155,8 @@ func show_conversation(display_name: String, messages: Array, online: bool, tint
 	_last_author = ""
 	_last_date = ""
 	_peer_typing = false
+	_friend = false
+	set_request(false)
 	_peer_avatar = avatar_tex
 	_peer_color = tint
 
@@ -312,6 +324,22 @@ func _build_header() -> Control:
 	h.add_theme_constant_override("separation", 10)
 	p.add_child(h)
 
+	# A phone shows one screen at a time, so the chat needs a way back.
+	_back = Button.new()
+	_back.custom_minimum_size = Vector2(28, 32)
+	_back.focus_mode = Control.FOCUS_NONE
+	_back.tooltip_text = "Back to the chat list"
+	_back.visible = false
+	_back.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	_back.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 4))
+	_back.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 4))
+	_back.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_back.pressed.connect(func() -> void: back_requested.emit())
+	var arrow := Icon.make(Icon.Kind.ARROW_LEFT, Style.TEXT, 20.0)
+	arrow.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_back.add_child(arrow)
+	h.add_child(_back)
+
 	_avatar = Avatar.new()
 	_avatar.custom_minimum_size = Vector2(26, 26)
 	_avatar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -325,6 +353,15 @@ func _build_header() -> Control:
 	_state.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	h.add_child(_state)
 	h.add_child(Style.spacer(true))
+
+	# Only a new person's chat shows this button.
+	_accept = Style.primary_button("Accept")
+	_accept.custom_minimum_size = Vector2(0, 30)
+	_accept.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_accept.visible = false
+	_accept.tooltip_text = "Move this chat to Direct Messages"
+	_accept.pressed.connect(func() -> void: request_accepted.emit())
+	h.add_child(_accept)
 
 	var search := Button.new()
 	search.custom_minimum_size = Vector2(32, 32)
@@ -616,7 +653,10 @@ func _set_online(online: bool) -> void:
 		_state.text = "typing ..."
 		_state.add_theme_color_override("font_color", Style.ACCENT)
 	else:
-		_state.text = "Online" if online else "Offline"
+		var state := "Online" if online else "Offline"
+		if _friend:
+			state += " · Friend"
+		_state.text = state
 		_state.add_theme_color_override("font_color", Style.GREEN if online else Style.FAINT)
 	_input.editable = online
 	_send.disabled = not online
@@ -740,6 +780,24 @@ func _message_row(msg: Dictionary, grouped: bool) -> Control:
 ## The bar above the chat. main.gd fills it during a call.
 func call_panel() -> CallPanel:
 	return _call_panel
+
+
+## A verified friend shows a mark in the header.
+## On a phone the header shows the Back button.
+func set_compact(value: bool) -> void:
+	if _back != null:
+		_back.visible = value
+
+
+func set_friend(value: bool) -> void:
+	_friend = value
+	_set_online(_online)
+
+
+## A new person's chat shows Accept until the user says yes.
+func set_request(value: bool) -> void:
+	if _accept != null:
+		_accept.visible = value
 
 
 func set_transfer_text(text: String) -> void:

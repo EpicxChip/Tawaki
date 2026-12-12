@@ -5,6 +5,8 @@ extends PanelContainer
 
 signal contact_selected(id: int)
 signal profile_pressed
+## The menu button shows or hides the left nav bar.
+signal rail_toggle_pressed
 
 const WIDTH := 260
 
@@ -12,7 +14,8 @@ var _list: VBoxContainer
 var _me_avatar: Avatar
 var _me_name: Label
 var _me_status: Label
-var _empty_text := "No connections yet.\nUse + on the left to host or join a chat."
+var _menu: Button
+var _empty_text := "No connections yet.\nUse the menu button to host or join a chat."
 
 
 func _init() -> void:
@@ -58,17 +61,59 @@ func show_contacts(contacts: Dictionary, active_id: int) -> void:
 		_list.add_child(hint)
 		return
 
-	var ids := contacts.keys()
-	ids.sort_custom(
-		func(a, b) -> bool:
-			return String(contacts[a]["name"]).to_lower() < String(contacts[b]["name"]).to_lower()
-	)
+	# New people wait in Message requests. Only a yes moves them to the
+	# Direct Messages list.
+	var requests: Array = []
+	var ids: Array = []
+	for id in contacts:
+		if bool(contacts[id].get("request", false)):
+			requests.append(id)
+		else:
+			ids.append(id)
+	var by_name := func(a, b) -> bool:
+		return String(contacts[a]["name"]).to_lower() < String(contacts[b]["name"]).to_lower()
+	ids.sort_custom(by_name)
+	requests.sort_custom(by_name)
+
+	if not requests.is_empty():
+		_list.add_child(_section("Message requests · %d" % requests.size()))
+		for id in requests:
+			_list.add_child(_row(contacts[id], int(id), int(id) == active_id, true))
+		_list.add_child(Style.vspace(10))
+
+	_list.add_child(_section("Direct messages"))
+	if ids.is_empty():
+		_list.add_child(_hint("No chats yet."))
 	for id in ids:
 		_list.add_child(_row(contacts[id], int(id), int(id) == active_id))
 
 
+## A quiet line under a caption, for an empty group.
+func _hint(text: String) -> Control:
+	var m := MarginContainer.new()
+	m.add_theme_constant_override("margin_left", 8)
+	m.add_theme_constant_override("margin_right", 8)
+	m.add_theme_constant_override("margin_top", 2)
+	m.add_theme_constant_override("margin_bottom", 2)
+	m.add_child(Style.label(text, 13, Style.MUTED, false, true))
+	return m
+
+
+## A small caption that starts a group of chats.
+func _section(title: String) -> Control:
+	var m := MarginContainer.new()
+	m.add_theme_constant_override("margin_left", 8)
+	m.add_theme_constant_override("margin_right", 8)
+	m.add_theme_constant_override("margin_top", 3)
+	m.add_theme_constant_override("margin_bottom", 3)
+	var l := Style.label(title.to_upper(), 11, Style.FAINT, true)
+	l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	m.add_child(l)
+	return m
+
+
 func set_empty_text(text: String) -> void:
-	_empty_text = text if text != "" else "No chats yet.\nUse + on the left to join someone on your network."
+	_empty_text = text if text != "" else "No chats yet.\nUse the menu button to join someone on your network."
 
 
 func set_identity(name: String, status: String, tex: Texture2D = null, color := Color.TRANSPARENT) -> void:
@@ -95,6 +140,21 @@ func _build_header() -> Control:
 	var h := HBoxContainer.new()
 	h.add_theme_constant_override("separation", 4)
 	p.add_child(h)
+	_menu = Button.new()
+	_menu.custom_minimum_size = Vector2(28, 28)
+	_menu.focus_mode = Control.FOCUS_NONE
+	_menu.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_menu.tooltip_text = "Show or hide the menu"
+	_menu.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	_menu.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 4))
+	_menu.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 4))
+	_menu.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_menu.pressed.connect(func() -> void: rail_toggle_pressed.emit())
+	var menu_icon := Icon.make(Icon.Kind.MENU, Style.MUTED, 20.0)
+	menu_icon.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_menu.add_child(menu_icon)
+	h.add_child(_menu)
+
 	var title := Style.label("Direct Messages", 15, Style.TEXT_BRIGHT, true)
 	title.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	h.add_child(title)
@@ -150,14 +210,15 @@ func _build_user_panel() -> Control:
 	return p
 
 
-func _row(c: Dictionary, id: int, active: bool) -> Button:
+func _row(c: Dictionary, id: int, active: bool, request := false) -> Button:
 	var online: bool = c.get("online", false)
 	var unread: int = int(c.get("unread", 0))
 	var b := Button.new()
 	b.custom_minimum_size = Vector2(0, 58)
 	b.focus_mode = Control.FOCUS_NONE
 	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	b.tooltip_text = "%s — %s" % [c.get("name", ""), "Online" if online else "Offline"]
+	var state := "Message request" if request else ("Online" if online else "Offline")
+	b.tooltip_text = "%s — %s" % [c.get("name", ""), state]
 	b.add_theme_stylebox_override("normal", Style.box(Style.SIDEBAR_ACTIVE if active else Color(0, 0, 0, 0), 4))
 	b.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 4))
 	b.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 4))

@@ -8,14 +8,29 @@ var _lan: LanDiscovery
 var _rail: NavRail
 var _sidebar: ConversationList
 var _chat: ChatView
+var _root: HBoxContainer
+var _chat_panel: PanelContainer
+## True on a narrow screen, such as a phone: the list or one chat, not both.
+var _phone := false
+## The left nav bar is a menu: open on a desktop, closed on a phone.
+var _rail_open := true
+var _rail_chosen := false
 var _dialog: ConnectDialog
 var _confirm: ConfirmDialog
+var _update_prompt: ConfirmDialog
+var _friends_dialog: FriendsDialog
 var _customize: CustomizeDialog
 var _settings: SettingsDialog
 var _update_panel: UpdatePanel
 var _title_bar: TitleBar
 var _updates: UpdateChecker
 var _update_version := ""
+## The version the app already asked about in this run.
+var _prompted_version := ""
+## A version to ask about after the profile window closes.
+var _pending_update_prompt := ""
+## Person uid -> true after the one box for their message request.
+var _request_alerted: Dictionary = {}
 var _tray: Tray
 var _alert: Alert
 var _notifier: Notifier
@@ -93,6 +108,9 @@ func _ready() -> void:
 	_chat.show_empty()
 	_start_listening()
 	_update_tray_info()
+	_apply_mobile_scale()
+	_apply_layout()
+	get_window().size_changed.connect(_on_window_resized)
 
 	if client.first_run:
 		_open_customize_dialog()
@@ -107,29 +125,29 @@ func _build() -> void:
 	add_child(bg)
 	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
-	var root := HBoxContainer.new()
-	root.add_theme_constant_override("separation", 0)
-	add_child(root)
-	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	root.offset_top = TITLE_H
+	_root = HBoxContainer.new()
+	_root.add_theme_constant_override("separation", 0)
+	add_child(_root)
+	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_root.offset_top = TITLE_H
 
 	_rail = NavRail.new()
-	root.add_child(_rail)
+	_root.add_child(_rail)
 
 	_sidebar = ConversationList.new()
-	root.add_child(_sidebar)
+	_root.add_child(_sidebar)
 
-	var panel := PanelContainer.new()
-	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	panel.clip_contents = true
+	_chat_panel = PanelContainer.new()
+	_chat_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_chat_panel.clip_contents = true
 	var sb := Style.box(Style.CHAT)
 	sb.corner_radius_top_left = 8
 	sb.corner_radius_top_right = 8
-	panel.add_theme_stylebox_override("panel", sb)
-	root.add_child(panel)
+	_chat_panel.add_theme_stylebox_override("panel", sb)
+	_root.add_child(_chat_panel)
 
 	_chat = ChatView.new()
-	panel.add_child(_chat)
+	_chat_panel.add_child(_chat)
 
 	_save_dialog = FileDialog.new()
 	_save_dialog.use_native_dialog = true
@@ -145,6 +163,12 @@ func _build() -> void:
 	_confirm = ConfirmDialog.new()
 	add_child(_confirm)
 
+	_update_prompt = ConfirmDialog.new()
+	add_child(_update_prompt)
+
+	_friends_dialog = FriendsDialog.new()
+	add_child(_friends_dialog)
+
 	_customize = CustomizeDialog.new()
 	add_child(_customize)
 
@@ -157,6 +181,8 @@ func _build() -> void:
 
 	_dialog.offset_top = TITLE_H
 	_confirm.offset_top = TITLE_H
+	_update_prompt.offset_top = TITLE_H
+	_friends_dialog.offset_top = TITLE_H
 	_customize.offset_top = TITLE_H
 	_settings.offset_top = TITLE_H
 	_update_panel.offset_top = TITLE_H
@@ -174,7 +200,10 @@ func _build() -> void:
 
 
 func _connect_signals() -> void:
+	_sidebar.rail_toggle_pressed.connect(_on_rail_toggle)
 	_rail.add_pressed.connect(_open_dialog)
+	_rail.friends_pressed.connect(_open_friends)
+	_friends_dialog.changed.connect(_on_friends_changed)
 	_rail.settings_pressed.connect(_settings.open)
 	_settings.profile_requested.connect(_on_settings_profile)
 	_settings.talk_key_changed.connect(_on_talk_key_changed)
@@ -184,8 +213,10 @@ func _connect_signals() -> void:
 	_chat.delete_requested.connect(_confirm_delete)
 	_chat.message_delete_requested.connect(client.delete_message)
 	_confirm.confirmed.connect(_do_delete)
+	_update_prompt.confirmed.connect(_on_update_accept)
 	_sidebar.profile_pressed.connect(_open_customize_dialog)
 	_customize.saved.connect(_on_profile_saved)
+	_customize.closed.connect(_on_customize_closed)
 	client.avatar_changed.connect(_on_avatar_changed)
 	_dialog.host_requested.connect(_on_host_requested)
 	_dialog.join_requested.connect(_on_join_requested)
@@ -214,6 +245,8 @@ func _connect_signals() -> void:
 	panel.mute_toggled.connect(calls.set_muted)
 	panel.deafen_toggled.connect(calls.set_deafened)
 	panel.talk_held.connect(calls.set_talking_now)
+	_chat.request_accepted.connect(_on_accept_request)
+	_chat.back_requested.connect(_on_chat_back)
 	_chat.typing_changed.connect(client.send_typing)
 	_chat.file_picked.connect(_on_file_picked)
 	_chat.save_requested.connect(_on_save_requested)
@@ -222,9 +255,12 @@ func _connect_signals() -> void:
 	client.error_reported.connect(_on_error)
 	client.connected_ok.connect(_on_connected)
 	client.peer_joined.connect(_on_peer_joined)
-	_updates.update_found.connect(_on_update_found)
+	# The editor has no install of its own, so it never asks.
+	if not OS.has_feature("editor"):
+		_updates.update_found.connect(_on_update_found)
 	_updates.install_progress.connect(_on_install_progress)
 	_updates.install_failed.connect(_on_install_failed)
+	_updates.install_note.connect(_on_install_note)
 
 
 ## The app is reachable as soon as it starts. Nobody presses a host button.
@@ -234,6 +270,80 @@ func _start_listening() -> void:
 		_lan.stop_hosting()
 		return
 	_lan.start_hosting(client.port)
+
+
+func _on_window_resized() -> void:
+	_apply_mobile_scale()
+	_apply_layout()
+
+
+## A phone screen is dense. Work in units about 411 wide, as a phone does.
+func _apply_mobile_scale() -> void:
+	if not (OS.has_feature("android") or OS.has_feature("mobile")):
+		return
+	var px := float(get_window().size.x)
+	if px <= 0.0:
+		return
+	get_window().content_scale_factor = clampf(px / 411.0, 1.0, 3.0)
+
+
+## A narrow screen shows the list, or one chat, never both. A wide screen
+## keeps the desktop layout. Call this with a width to check another size.
+func _apply_layout(width := -1.0) -> void:
+	var w := width
+	if w < 0.0:
+		# The window is in pixels; the layout is in the scaled units.
+		w = float(get_window().size.x) / maxf(get_window().content_scale_factor, 0.001)
+	_phone = w < 760.0
+	_title_bar.visible = not _phone
+	_root.offset_top = 0 if _phone else TITLE_H
+	var showing := client.active_id != 0
+	if not _rail_chosen:
+		_rail_open = not _phone
+	# On a phone a chat takes the whole screen, so the menu waits.
+	_rail.visible = _rail_open and not (_phone and showing)
+	if _phone:
+		_sidebar.custom_minimum_size = Vector2(0, 0)
+		_sidebar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_sidebar.visible = not showing
+		_chat_panel.visible = showing
+	else:
+		_sidebar.custom_minimum_size = Vector2(ConversationList.WIDTH, 0)
+		_sidebar.size_flags_horizontal = Control.SIZE_FILL
+		_sidebar.visible = true
+		_chat_panel.visible = true
+	_chat.set_compact(_phone)
+	# A window that fits the phone, also for the dialogs.
+	for d in [_dialog, _confirm, _customize, _settings, _friends_dialog]:
+		d.offset_top = _root.offset_top
+		d.fit(w)
+	_update_panel.offset_top = _root.offset_top
+	_update_panel.fit(w)
+
+
+## The menu button in the list header shows or hides the left nav bar.
+func _on_rail_toggle() -> void:
+	_rail_open = not _rail_open
+	_rail_chosen = true
+	_apply_layout()
+
+
+## The Back button of a chat on a phone.
+func _on_chat_back() -> void:
+	client.set_active(0)
+	_chat.show_empty()
+	_sidebar.show_contacts(client.contacts, 0)
+	_apply_layout()
+
+
+## The Friends window shows the own code and the saved codes.
+func _open_friends() -> void:
+	_friends_dialog.open(client.identity.code, client.friends)
+
+
+## A code was added or removed. Check the open chats again.
+func _on_friends_changed() -> void:
+	client.refresh_friends()
 
 
 func _open_dialog() -> void:
@@ -417,11 +527,44 @@ func _hide_link_banner() -> void:
 	_chat.hide_link_banner()
 
 
+## The app asks once for each new version. The title bar keeps the button
+## when the user says Later.
 func _on_update_found(version: String, _url: String) -> void:
-	if OS.has_feature("editor"):
-		return
 	_update_version = version
 	_title_bar.show_update(version)
+	_ask_update(version)
+
+
+## Ask about the new version, but not while the profile window is open.
+## The first-run profile window has the user's attention.
+func _ask_update(version: String) -> void:
+	if _prompted_version == version:
+		return
+	if _customize.visible:
+		_pending_update_prompt = version
+		return
+	_prompted_version = version
+	var text := "You have v%s. Download the new version now?" % AppInfo.VERSION
+	if OS.get_name() == "Android":
+		text += "\n\nThe new APK opens in your browser. Tap it to install."
+	else:
+		text += "\n\nYour chats stay. The app closes and starts again."
+	_update_prompt.open_prompt("Update to v%s" % version, text, "Update now", "Later", false)
+
+
+## The profile window is gone. Ask about a waiting update now.
+func _on_customize_closed() -> void:
+	if _pending_update_prompt == "" or _customize.visible:
+		return
+	var version := _pending_update_prompt
+	_pending_update_prompt = ""
+	_ask_update(version)
+
+
+## The user said yes to the update question.
+func _on_update_accept() -> void:
+	_update_prompt.close_dialog()
+	_on_update_pressed()
 
 
 func _on_update_pressed() -> void:
@@ -440,6 +583,13 @@ func _on_install_progress(received: int, total: int) -> void:
 		_title_bar.set_update_text("Downloading %d MB ..." % maxi(received / 1048576, 1))
 	else:
 		_title_bar.set_update_text("Downloading %d%%" % int(100.0 * received / total))
+
+
+## The app cannot install the file itself, for example on Android.
+func _on_install_note(message: String) -> void:
+	_title_bar.set_update_busy(false)
+	_title_bar.set_update_text("Update ready")
+	_update_panel.show_note(message)
 
 
 func _on_install_failed(message: String) -> void:
@@ -496,8 +646,11 @@ func _do_delete() -> void:
 	_pending_delete = 0
 	if id == 0:
 		return
+	var c: Dictionary = client.contacts.get(id, {})
+	_request_alerted.erase(String(c.get("uid", "")))
 	client.delete_conversation(id)
 	_chat.show_empty()
+	_apply_layout()
 
 
 func _on_peer_joined(id: int) -> void:
@@ -522,6 +675,7 @@ func _on_status_changed() -> void:
 		_lan.stop_hosting()
 	if _dialog.visible:
 		_dialog.set_online(client.is_linked())
+		_dialog.set_local_addresses(_address_text())
 
 
 func _on_contacts_changed() -> void:
@@ -538,6 +692,7 @@ func _on_contacts_changed() -> void:
 	if client.active_id != 0 and client.contacts.has(client.active_id):
 		var c: Dictionary = client.contacts[client.active_id]
 		_chat.update_header(String(c["name"]), bool(c["online"]), c.get("avatar_tex"), c.get("color", Color.TRANSPARENT))
+		_chat.set_friend(bool(c.get("friend", false)))
 	else:
 		_chat.show_empty()
 
@@ -562,7 +717,11 @@ func _on_message_alert(id: int, msg: Dictionary) -> void:
 	_alert.play()
 	if hidden:
 		w.request_attention()
-		_notifier.notify(String(msg.get("author", "New message")), _alert_text(msg), id)
+		var c: Dictionary = client.contacts.get(id, {})
+		if bool(c.get("request", false)):
+			_notify_request(id, c)
+		else:
+			_notifier.notify(String(msg.get("author", "New message")), _alert_text(msg), id)
 
 
 
@@ -572,6 +731,19 @@ func _should_alert(id: int, msg: Dictionary, hidden: bool) -> bool:
 	if msg.get("self", false) or msg.get("system", false):
 		return false
 	return hidden or id != client.active_id
+
+
+## A new person gets one box, and the box never shows their text. This stops
+## a stranger from putting bad words on the user's screen.
+func _notify_request(id: int, c: Dictionary) -> void:
+	var key := String(c.get("uid", ""))
+	if key == "":
+		key = str(id)
+	if _request_alerted.has(key):
+		return
+	_request_alerted[key] = true
+	var person := String(c.get("name", ""))
+	_notifier.notify(person if person != "" else "A new person", "Wants to send you a message", id)
 
 
 ## What a desktop notification says under the name: the message, or the file.
@@ -603,6 +775,14 @@ func _on_notification_opened(contact_id: int) -> void:
 	if contact_id != 0 and client.contacts.has(contact_id):
 		_open_contact(contact_id)
 	_restore_window()
+
+
+## The user let a new person into Direct Messages.
+func _on_accept_request() -> void:
+	if client.active_id == 0:
+		return
+	client.accept_request(client.active_id)
+	_chat.set_request(false)
 
 
 ## A file dropped on the window goes to the open chat.
@@ -752,8 +932,11 @@ func _open_contact(id: int) -> void:
 	client.set_active(id)
 	var tint: Color = c.get("color", Avatar.color_for(String(c["name"])))
 	_chat.show_conversation(String(c["name"]), c["messages"], bool(c["online"]), tint, c.get("avatar_tex"))
+	_chat.set_request(bool(c.get("request", false)))
+	_chat.set_friend(bool(c.get("friend", false)))
 	_chat.set_peer_typing(bool(c.get("typing", false)))
 	_sidebar.show_contacts(client.contacts, id)
+	_apply_layout()
 
 
 func _address_text() -> String:
@@ -761,5 +944,10 @@ func _address_text() -> String:
 	var text := "No local IPv4 address found."
 	if not addrs.is_empty():
 		text = "Your local address: " + ", ".join(addrs)
-	text += "\nOn the internet, forward this port on your router and share your public IP."
+	if client.public_address != "":
+		text += "\nYour public address: %s\nShare it. The router sends this port to this app." % client.public_address
+	else:
+		text += "\nOn the internet, forward this port on your router and share your public IP."
+		if client.upnp_text != "":
+			text += "\n" + client.upnp_text
 	return text
