@@ -6,9 +6,13 @@ extends PanelContainer
 signal minimize_pressed
 signal maximize_pressed
 signal close_pressed
+signal update_pressed
 
 const HEIGHT := 36
 const BUTTON := 26
+
+var _version_label: Label
+var _update_button: Button
 
 
 class Glyph extends Control:
@@ -59,7 +63,33 @@ func _init() -> void:
 	name_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	row.add_child(name_label)
 
+	_version_label = Style.label("v" + AppInfo.VERSION, 11, Style.FAINT)
+	_version_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_version_label.tooltip_text = "You run version %s. GitHub has %s." % [AppInfo.VERSION, AppInfo.RELEASES_URL]
+	_version_label.mouse_filter = Control.MOUSE_FILTER_PASS
+	row.add_child(_version_label)
+
 	row.add_child(Style.spacer(true))
+
+	var updates := HBoxContainer.new()
+	updates.add_theme_constant_override("separation", 8)
+	row.add_child(updates)
+
+	_update_button = Button.new()
+	_update_button.visible = false
+	_update_button.focus_mode = Control.FOCUS_NONE
+	_update_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_update_button.add_theme_stylebox_override("normal", Style.box(Style.GREEN, 5, 10, 4))
+	_update_button.add_theme_stylebox_override("hover", Style.box(Color("#1e8f4e"), 5, 10, 4))
+	_update_button.add_theme_stylebox_override("pressed", Style.box(Color("#187a42"), 5, 10, 4))
+	_update_button.add_theme_stylebox_override("disabled", Style.box(Color("#2f5c42"), 5, 10, 4))
+	_update_button.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_update_button.add_theme_color_override("font_color", Color.WHITE)
+	_update_button.add_theme_color_override("font_disabled_color", Color(1, 1, 1, 0.6))
+	_update_button.add_theme_font_override("font", Style.bold())
+	_update_button.add_theme_font_size_override("font_size", 12)
+	_update_button.pressed.connect(func() -> void: update_pressed.emit())
+	updates.add_child(_update_button)
 
 	var buttons := HBoxContainer.new()
 	buttons.add_theme_constant_override("separation", 2)
@@ -99,6 +129,22 @@ func _window_button(glyph_kind: int, tooltip: String, hover: Color, pressed: Col
 	b.mouse_entered.connect(func() -> void: g.color = Color.WHITE)
 	b.mouse_exited.connect(func() -> void: g.color = Style.MUTED)
 	return b
+
+
+## Show the update button with the version GitHub has.
+func show_update(version: String) -> void:
+	_update_button.text = "Update to v%s" % version
+	_update_button.tooltip_text = "Download version %s and start the app again." % version
+	_update_button.disabled = false
+	_update_button.visible = true
+
+
+func set_update_text(text: String) -> void:
+	_update_button.text = text
+
+
+func set_update_busy(busy: bool) -> void:
+	_update_button.disabled = busy
 
 
 ## A press on the empty part of the bar moves the window.

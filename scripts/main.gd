@@ -11,6 +11,8 @@ var _dialog: ConnectDialog
 var _confirm: ConfirmDialog
 var _customize: CustomizeDialog
 var _title_bar: TitleBar
+var _updates: UpdateChecker
+var _update_version := ""
 var _tray: Tray
 var _pending_delete := 0
 var _was_maximized := false
@@ -22,7 +24,7 @@ const TITLE_H := 36
 func _ready() -> void:
 	# Godot quits on the close request by itself. Turn that off so the app can go to the tray.
 	get_tree().auto_accept_quit = false
-	get_window().title = AppInfo.NAME
+	get_window().title = "%s %s" % [AppInfo.NAME, AppInfo.VERSION]
 	get_window().borderless = true
 	get_window().min_size = Vector2i(820, 520)
 
@@ -36,6 +38,11 @@ func _ready() -> void:
 	add_child(_lan)
 	_lan.host_found.connect(_refresh_lan)
 	_lan.host_lost.connect(_refresh_lan)
+
+	_updates = UpdateChecker.new()
+	add_child(_updates)
+	# Only a build from a file can replace itself.
+	_updates.auto = not OS.has_feature("editor")
 
 	_tray = Tray.new()
 	add_child(_tray)
@@ -106,6 +113,7 @@ func _build() -> void:
 	_title_bar.minimize_pressed.connect(_minimize_window)
 	_title_bar.maximize_pressed.connect(_toggle_maximize)
 	_title_bar.close_pressed.connect(_on_close_requested)
+	_title_bar.update_pressed.connect(_on_update_pressed)
 
 	WindowGrips.attach(self)
 
@@ -130,6 +138,9 @@ func _connect_signals() -> void:
 	client.error_reported.connect(_on_error)
 	client.connected_ok.connect(_on_connected)
 	client.peer_joined.connect(_on_peer_joined)
+	_updates.update_found.connect(_on_update_found)
+	_updates.install_progress.connect(_on_install_progress)
+	_updates.install_failed.connect(_on_install_failed)
 
 
 ## The app is reachable as soon as it starts. Nobody presses a host button.
@@ -236,6 +247,34 @@ func _restore_window() -> void:
 
 func _on_connected() -> void:
 	_dialog.close_dialog()
+
+
+func _on_update_found(version: String, _url: String) -> void:
+	if OS.has_feature("editor"):
+		return
+	_update_version = version
+	_title_bar.show_update(version)
+
+
+func _on_update_pressed() -> void:
+	if _update_version == "":
+		return
+	_title_bar.set_update_busy(true)
+	_title_bar.set_update_text("Downloading v%s ..." % _update_version)
+	_updates.install()
+
+
+func _on_install_progress(received: int, total: int) -> void:
+	_title_bar.set_update_busy(true)
+	if total <= 0:
+		_title_bar.set_update_text("Downloading %d MB ..." % maxi(received / 1048576, 1))
+	else:
+		_title_bar.set_update_text("Downloading %d%%" % int(100.0 * received / total))
+
+
+func _on_install_failed(message: String) -> void:
+	_title_bar.set_update_busy(false)
+	_title_bar.set_update_text(message)
 
 
 func _open_customize_dialog() -> void:
