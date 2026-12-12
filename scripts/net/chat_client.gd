@@ -30,6 +30,8 @@ const SETTINGS_PATH := "user://settings.cfg"
 ## The people the user let into Direct Messages.
 const ACCEPTED_PATH := "user://accepted.cfg"
 const AVATAR_PATH := "user://avatar.png"
+## The last picture of every person, so a restart shows it again.
+const AVATAR_DIR := "user://avatars"
 const AVATAR_SIZE := 128
 ## A peer who stops typing is cleared after this long.
 const TYPING_HOLD_MS := 5000
@@ -346,6 +348,8 @@ func _apply_hello(id: int, info: Dictionary) -> void:
 	var peer_color := Color(info.get("color", Color.TRANSPARENT))
 	if int(info.get("v", 0)) >= 2:
 		c["v2"] = true
+	# The other build can show a screen during a call.
+	c["screen"] = bool(info.get("screen", false))
 	var peer_avatar := PackedByteArray(info.get("avatar", PackedByteArray()))
 	c["name"] = peer_name if peer_name.strip_edges() != "" else String(c["name"])
 	c["online"] = true
@@ -753,6 +757,7 @@ func _send_hello(id: int = 0) -> void:
 		# that this hello really comes from the owner of the friend code.
 		"pub": identity.public_pem,
 		"sig": identity.sign_text(Identity.payload(user_id, display_name)),
+		"screen": true,
 	}
 	_rpc_hello.rpc_id(id, display_name, user_id, my_avatar_png, my_color)
 	_rpc_hello_v2.rpc_id(id, info)
@@ -885,6 +890,7 @@ func _ensure_contact(id: int, fallback_name := "", ip := "") -> Dictionary:
 			"unread": 0,
 			"typing": false,
 			"v2": false,
+			"screen": false,
 			"greeted": false,
 			"messages": [],
 			"avatar": PackedByteArray(),
@@ -945,6 +951,46 @@ func _set_contact_avatar(id: int, data: PackedByteArray) -> void:
 	var c := _ensure_contact(id)
 	c["avatar"] = data
 	c["avatar_tex"] = ImageTexture.create_from_image(img)
+	# Keep the picture on the disk, so the next start shows it before the
+	# other person connects.
+	_save_contact_avatar(_contact_key(c), data)
+
+
+## The name a person's picture is saved under: the user id if known.
+func _contact_key(c: Dictionary) -> String:
+	var key := String(c.get("uid", ""))
+	if key == "":
+		key = String(c.get("ip", ""))
+	if key == "":
+		key = String(c.get("history_key", ""))
+	return key
+
+
+func _avatar_path(key: String) -> String:
+	return AVATAR_DIR + "/" + key.md5_text() + ".png"
+
+
+func _save_contact_avatar(key: String, data: PackedByteArray) -> void:
+	if key == "" or data.is_empty():
+		return
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(AVATAR_DIR))
+	var file := FileAccess.open(_avatar_path(key), FileAccess.WRITE)
+	if file == null:
+		return
+	file.store_buffer(data)
+
+
+## The last known picture of a person, or null. A restart uses this.
+func _load_contact_avatar(key: String) -> Texture2D:
+	if key == "":
+		return null
+	var path := _avatar_path(key)
+	if not FileAccess.file_exists(path):
+		return null
+	var img := Image.new()
+	if img.load(path) != OK:
+		return null
+	return ImageTexture.create_from_image(img)
 
 
 func delete_conversation(id: int) -> void:
@@ -952,6 +998,10 @@ func delete_conversation(id: int) -> void:
 		return
 	var c: Dictionary = contacts[id]
 	history.remove_conversation(String(c.get("history_key", "")), String(c.get("ip", "")), String(c.get("uid", "")))
+	# The saved picture of this chat is no longer needed.
+	var pic_key := _contact_key(c)
+	if pic_key != "":
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(_avatar_path(pic_key)))
 	# A deleted chat is new again, so the next message is a request.
 	var gone_uid := String(c.get("uid", ""))
 	if gone_uid != "" and accepted.has(gone_uid):
@@ -1105,11 +1155,14 @@ func load_saved_conversations() -> void:
 			"unread": 0,
 			"typing": false,
 			"v2": false,
+			"screen": false,
 			"greeted": false,
 			"messages": messages,
 			"avatar": PackedByteArray(),
 			"avatar_tex": null,
 		}
+		# Show the last picture of the person, also before they connect.
+		c["avatar_tex"] = _load_contact_avatar(k)
 		for item in history.recent:
 			var ikey := String(item.get("uid", ""))
 			if ikey == "":

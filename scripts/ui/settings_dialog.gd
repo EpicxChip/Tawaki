@@ -32,11 +32,77 @@ var _level := 0.0
 
 
 var _panel: PanelContainer
+## The window is one line on a desktop and a column on a narrow screen.
+var _row: BoxContainer
+var _rail: PanelContainer
+var _tabs_box: BoxContainer
+var _modes: BoxContainer
+var _modes_spacer: Control
+var _monitor_row: BoxContainer
+var _menu: Button
+## The layer that holds the settings menu of a phone. It covers the window.
+var _drawer_layer: Control
+## The width of the settings menu on a phone.
+const DRAWER_W := 170
+## True while the settings menu of a phone is open.
+var _drawer_open := false
+## True on a phone: the tabs hide in a menu, and long rows stack.
+var _compact := false
 
 
 ## A narrow screen, such as a phone, keeps the window inside the screen.
 func fit(width: float) -> void:
 	_panel.custom_minimum_size.x = clampf(width - 24.0, 260.0, 660.0)
+	_set_compact(width < 760.0)
+
+
+## A phone has no room for a side rail, and long rows get cut off. The tabs
+## hide behind the menu button, and the rows stack one above the other.
+func _set_compact(value: bool) -> void:
+	if _compact == value:
+		return
+	_compact = value
+	_drawer_open = false
+	if _drawer_layer != null:
+		_drawer_layer.visible = false
+	if _row != null:
+		_row.vertical = value
+	if _rail != null and _drawer_layer != null:
+		# The menu is part of the window on a desktop and slides over it on
+		# a phone, from the left edge of the screen.
+		if value:
+			_rail.reparent(_drawer_layer)
+			_rail.set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE)
+			_rail.offset_right = float(DRAWER_W)
+			_rail.position = Vector2(-float(DRAWER_W), 0.0)
+			_rail.visible = false
+		else:
+			_rail.reparent(_row)
+			_row.move_child(_rail, 0)
+			_rail.set_anchors_preset(Control.PRESET_TOP_LEFT)
+			_rail.position = Vector2.ZERO
+			_rail.visible = true
+		_rail.custom_minimum_size = Vector2(DRAWER_W, 0) if value else Vector2(150, 0)
+		var sb := Style.box(Style.PANEL, 10)
+		if value:
+			sb.corner_radius_top_left = 0
+			sb.corner_radius_bottom_left = 0
+		else:
+			sb.corner_radius_top_right = 0
+			sb.corner_radius_bottom_right = 0
+		_rail.add_theme_stylebox_override("panel", sb)
+	if _tabs_box != null:
+		_tabs_box.vertical = true
+	if _modes != null:
+		_modes.vertical = value
+		_modes.add_theme_constant_override("separation", 6 if value else 18)
+	if _modes_spacer != null:
+		_modes_spacer.visible = not value
+	if _monitor_row != null:
+		_monitor_row.vertical = value
+		_monitor_row.add_theme_constant_override("separation", 6 if value else 10)
+	if _monitor_button != null:
+		_monitor_button.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if value else Control.SIZE_FILL
 
 
 func _init() -> void:
@@ -60,8 +126,9 @@ func _init() -> void:
 	_panel.add_theme_stylebox_override("panel", Style.box(Style.SIDEBAR, 10, 0, 0))
 	center.add_child(_panel)
 
-	var row := HBoxContainer.new()
+	var row := BoxContainer.new()
 	row.add_theme_constant_override("separation", 0)
+	_row = row
 	_panel.add_child(row)
 
 	row.add_child(_build_rail())
@@ -79,7 +146,11 @@ func _init() -> void:
 	row.add_child(pad)
 
 	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 4)
 	content.add_child(head)
+	_menu = _menu_button()
+	_menu.pressed.connect(_on_menu_pressed)
+	head.add_child(_menu)
 	var title := Style.label("Settings", 20, Style.TEXT_BRIGHT, true)
 	title.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	head.add_child(title)
@@ -95,6 +166,18 @@ func _init() -> void:
 
 	_about_page = _build_about()
 	content.add_child(_about_page)
+
+	# The menu of a phone slides over the window, so it is the top layer.
+	_drawer_layer = Control.new()
+	_drawer_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_drawer_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_drawer_layer.visible = false
+	add_child(_drawer_layer)
+	var shade := ColorRect.new()
+	shade.color = Color(0, 0, 0, 0.4)
+	shade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	shade.gui_input.connect(_on_drawer_dim_input)
+	_drawer_layer.add_child(shade)
 
 	_select(Tab.VOICE)
 
@@ -129,6 +212,8 @@ func open() -> void:
 
 func close_dialog() -> void:
 	visible = false
+	if _drawer_open:
+		_close_drawer()
 	_capturing = false
 	_level = 0.0
 	_meter.value = 0.0
@@ -154,27 +239,91 @@ func _build_rail() -> Control:
 	sb.corner_radius_top_right = 0
 	sb.corner_radius_bottom_right = 0
 	rail.add_theme_stylebox_override("panel", sb)
-
-	var v := VBoxContainer.new()
-	v.add_theme_constant_override("separation", 2)
-	rail.add_child(v)
+	_rail = rail
 
 	var pad := MarginContainer.new()
 	pad.add_theme_constant_override("margin_left", 8)
 	pad.add_theme_constant_override("margin_right", 8)
 	pad.add_theme_constant_override("margin_top", 16)
-	v.add_child(pad)
+	rail.add_child(pad)
 
-	var tabs := VBoxContainer.new()
+	var tabs := BoxContainer.new()
+	tabs.vertical = true
 	tabs.add_theme_constant_override("separation", 2)
 	pad.add_child(tabs)
+	_tabs_box = tabs
 
 	_tab_buttons.append(_tab_button("Voice", Tab.VOICE, tabs))
 	_tab_buttons.append(_tab_button("About", Tab.ABOUT, tabs))
 	return rail
 
 
-func _tab_button(text: String, tab: int, parent: VBoxContainer) -> Button:
+## The three lines that show or hide the settings menu.
+func _menu_button() -> Button:
+	var b := Button.new()
+	b.custom_minimum_size = Vector2(28, 28)
+	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	b.focus_mode = Control.FOCUS_NONE
+	b.tooltip_text = "Show or hide the settings menu"
+	b.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	b.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 4))
+	b.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 4))
+	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	var ic := Icon.make(Icon.Kind.MENU, Style.MUTED, 20.0)
+	ic.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	b.add_child(ic)
+	return b
+
+
+## A desktop hides the rail in place. A phone slides the menu in and out.
+func _on_menu_pressed() -> void:
+	if _compact:
+		if _drawer_open:
+			_close_drawer()
+		else:
+			_open_drawer()
+		return
+	if _rail != null:
+		_rail.visible = not _rail.visible
+
+
+func _open_drawer() -> void:
+	if _rail == null or _drawer_layer == null:
+		return
+	_drawer_open = true
+	_drawer_layer.visible = true
+	_rail.visible = true
+	_rail.position = Vector2(-float(DRAWER_W), 0.0)
+	var tween := create_tween()
+	tween.tween_property(_rail, "position:x", 0.0, 0.16).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+
+
+func _close_drawer() -> void:
+	if _rail == null or not _drawer_open:
+		return
+	_drawer_open = false
+	var tween := create_tween()
+	tween.tween_property(_rail, "position:x", -float(DRAWER_W), 0.14).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	tween.tween_callback(_hide_drawer)
+
+
+func _hide_drawer() -> void:
+	if _drawer_open:
+		return
+	if _drawer_layer != null:
+		_drawer_layer.visible = false
+	if _rail != null:
+		_rail.visible = false
+		_rail.position = Vector2(-float(DRAWER_W), 0.0)
+
+
+## A press on the dark area beside the menu closes it.
+func _on_drawer_dim_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		_close_drawer()
+
+
+func _tab_button(text: String, tab: int, parent: BoxContainer) -> Button:
 	var b := Style.text_button(text)
 	b.custom_minimum_size = Vector2(0, 36)
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -189,6 +338,9 @@ func _select(tab: int) -> void:
 	_capturing = false
 	_voice_page.visible = tab == Tab.VOICE
 	_about_page.visible = tab == Tab.ABOUT
+	# A phone shows the menu over the page, so a choice closes it.
+	if _compact and _drawer_open:
+		_close_drawer()
 	_level = 0.0
 	for i in _tab_buttons.size():
 		var active := i == tab
@@ -215,8 +367,9 @@ func _build_voice() -> Control:
 	_input_value = in_row[1]
 	v.add_child(in_row[2])
 
-	var modes := HBoxContainer.new()
+	var modes := BoxContainer.new()
 	modes.add_theme_constant_override("separation", 18)
+	_modes = modes
 	_push_to_talk = _check("Push to talk", "")
 	_push_to_talk.toggled.connect(_on_push_to_talk)
 	modes.add_child(_push_to_talk)
@@ -238,7 +391,8 @@ func _build_voice() -> Control:
 	_noise_gate = _check("Cut background noise", "Quiet sounds from your room are not sent.")
 	_noise_gate.toggled.connect(_on_noise_gate)
 	modes.add_child(_noise_gate)
-	modes.add_child(Style.spacer(true))
+	_modes_spacer = Style.spacer(true)
+	modes.add_child(_modes_spacer)
 	v.add_child(modes)
 
 	v.add_child(Style.vspace(4))
@@ -267,8 +421,9 @@ func _build_voice() -> Control:
 	var hint := Style.label("Speak now. The bar moves with your voice.", 12, Style.MUTED, false, true)
 	v.add_child(hint)
 
-	var row := HBoxContainer.new()
+	var row := BoxContainer.new()
 	row.add_theme_constant_override("separation", 10)
+	_monitor_row = row
 	_monitor_button = Style.primary_button("Test microphone")
 	_monitor_button.tooltip_text = "Play your own voice back"
 	_monitor_button.pressed.connect(_toggle_monitor)
@@ -321,6 +476,9 @@ func _caption(text: String) -> Label:
 func _device_picker() -> OptionButton:
 	var ob := OptionButton.new()
 	ob.custom_minimum_size = Vector2(0, 34)
+	# A long device name must not make the window wider than the screen.
+	ob.clip_text = true
+	ob.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	ob.add_theme_stylebox_override("normal", Style.box(Style.INPUT, 5, 10, 4))
 	ob.add_theme_stylebox_override("hover", Style.box(Style.SIDEBAR_HOVER, 5, 10, 4))
 	ob.add_theme_stylebox_override("pressed", Style.box(Style.SIDEBAR_ACTIVE, 5, 10, 4))

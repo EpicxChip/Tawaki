@@ -11,11 +11,15 @@ signal mute_toggled(value: bool)
 signal deafen_toggled(value: bool)
 ## The talk button went down (true) or up (false).
 signal talk_held(value: bool)
+## The Share button: start or stop sending your screen.
+signal share_pressed
 
 enum Mode { HIDDEN, INCOMING, CALLING, ACTIVE }
 
 const TALK_COLOR := Color("#23a55a")
 
+var _row: HBoxContainer
+var _text: VBoxContainer
 var _self_avatar: Avatar
 var _peer_avatar: Avatar
 var _self_ring: PanelContainer
@@ -27,7 +31,11 @@ var _decline: Button
 var _mute: Button
 var _deafen: Button
 var _talk: Button
+var _share: Button
 var _end: Button
+var _share_enabled := false
+var _sharing := false
+var _compact := false
 var _mode := Mode.HIDDEN
 var _push_to_talk := false
 var _talk_key_text := "Ctrl+Space"
@@ -43,6 +51,7 @@ func _init() -> void:
 
 	var h := HBoxContainer.new()
 	h.add_theme_constant_override("separation", 10)
+	_row = h
 	add_child(h)
 
 	_self_avatar = Avatar.new()
@@ -56,6 +65,7 @@ func _init() -> void:
 	var text := VBoxContainer.new()
 	text.add_theme_constant_override("separation", 1)
 	text.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_text = text
 	h.add_child(text)
 	_title = Style.label("", 15, Style.TEXT_BRIGHT, true)
 	text.add_child(_title)
@@ -124,6 +134,14 @@ func _buttons(h: HBoxContainer) -> void:
 	_deafen.toggled.connect(_on_deafen)
 	h.add_child(_deafen)
 
+	_share = Style.text_button("Share screen")
+	_share.visible = false
+	_share.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_share.add_theme_color_override("font_color", Style.TEXT_BRIGHT)
+	_share.tooltip_text = "Show your screen to the other person"
+	_share.pressed.connect(func() -> void: share_pressed.emit())
+	h.add_child(_share)
+
 	_end = _icon_button(Icon.Kind.PHONE_END, "End the call", true)
 	_end.pressed.connect(func() -> void: end_pressed.emit())
 	h.add_child(_end)
@@ -177,6 +195,7 @@ func hide_panel() -> void:
 	_mode = Mode.HIDDEN
 	visible = false
 	_refresh_talk_button()
+	_refresh_share()
 	_set_talking(false, false)
 
 
@@ -200,6 +219,22 @@ func set_talk_key(text: String) -> void:
 
 func _refresh_talk_button() -> void:
 	_talk.visible = _push_to_talk and _mode == Mode.ACTIVE
+
+
+## Show the Share button when both sides can share a screen.
+func set_share(enabled: bool, sharing: bool) -> void:
+	_share_enabled = enabled
+	_sharing = sharing
+	_refresh_share()
+
+
+func _refresh_share() -> void:
+	if _share == null:
+		return
+	_share.text = "Stop sharing" if _sharing else "Share screen"
+	_share.tooltip_text = "Stop sending your screen" if _sharing else "Show your screen to the other person"
+	# A phone never enables this button, so a narrow window can show it too.
+	_share.visible = _share_enabled and _mode == Mode.ACTIVE
 
 
 func set_flags(muted: bool, deafened: bool) -> void:
@@ -232,9 +267,28 @@ func _show(mode: int, person: String, tex: Texture2D, color: Color, self_name: S
 	_deafen.visible = mode == Mode.ACTIVE
 	_end.visible = mode == Mode.ACTIVE
 	_refresh_talk_button()
+	_refresh_share()
 	if mode != Mode.ACTIVE:
 		set_flags(false, false)
 	_set_talking(false, false)
+
+
+## A phone has less room. Hide your own picture, close the gaps, and let a long
+## name get short dots, so mute, deafen and end stay on the screen.
+func set_compact(value: bool) -> void:
+	_compact = value
+	_refresh_share()
+	if _row != null:
+		_row.add_theme_constant_override("separation", 6 if value else 10)
+	if _self_ring != null:
+		_self_ring.visible = not value
+	if _text != null:
+		_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL if value else Control.SIZE_FILL
+	for label in [_title, _status]:
+		if label == null:
+			continue
+		label.clip_text = value
+		label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS if value else TextServer.OVERRUN_NO_TRIMMING
 
 
 func set_self(tex: Texture2D, color: Color) -> void:

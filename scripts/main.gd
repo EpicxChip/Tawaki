@@ -4,6 +4,7 @@ extends Control
 
 var client: ChatClient
 var calls: CallManager
+var screen_share: ScreenShare
 var _lan: LanDiscovery
 var _rail: NavRail
 var _sidebar: ConversationList
@@ -23,6 +24,10 @@ var _customize: CustomizeDialog
 var _settings: SettingsDialog
 var _update_panel: UpdatePanel
 var _title_bar: TitleBar
+## The shared screen on the whole window, and its exit button.
+var _fullscreen
+## The window that asks which screen or window to share (Windows only).
+var _picker
 var _updates: UpdateChecker
 var _update_version := ""
 ## The version the app already asked about in this run.
@@ -53,6 +58,9 @@ var _ptt_ctrl := true
 var _ptt_shift := false
 var _ptt_alt := false
 
+const ScreenFull := preload("res://scripts/ui/screen_fullscreen.gd")
+const SharePicker := preload("res://scripts/ui/share_picker.gd")
+
 const TITLE_H := 36
 
 
@@ -70,6 +78,11 @@ func _ready() -> void:
 	calls = CallManager.new()
 	calls.name = "CallManager"
 	add_child(calls)
+
+	# The same name on both apps, so the screen RPCs find the node.
+	screen_share = ScreenShare.new()
+	screen_share.name = "ScreenShare"
+	add_child(screen_share)
 
 	_lan = LanDiscovery.new()
 	_lan.name = "LanDiscovery"
@@ -179,6 +192,9 @@ func _build() -> void:
 	_update_panel = UpdatePanel.new()
 	add_child(_update_panel)
 
+	_picker = SharePicker.new()
+	add_child(_picker)
+
 	_dialog.offset_top = TITLE_H
 	_confirm.offset_top = TITLE_H
 	_update_prompt.offset_top = TITLE_H
@@ -186,6 +202,7 @@ func _build() -> void:
 	_customize.offset_top = TITLE_H
 	_settings.offset_top = TITLE_H
 	_update_panel.offset_top = TITLE_H
+	_picker.offset_top = TITLE_H
 
 	_title_bar = TitleBar.new()
 	add_child(_title_bar)
@@ -195,6 +212,10 @@ func _build() -> void:
 	_title_bar.maximize_pressed.connect(_toggle_maximize)
 	_title_bar.close_pressed.connect(_on_close_requested)
 	_title_bar.update_pressed.connect(_on_update_pressed)
+
+	# Above everything, also above the title bar.
+	_fullscreen = ScreenFull.new()
+	add_child(_fullscreen)
 
 	WindowGrips.attach(self)
 
@@ -245,6 +266,13 @@ func _connect_signals() -> void:
 	panel.mute_toggled.connect(calls.set_muted)
 	panel.deafen_toggled.connect(calls.set_deafened)
 	panel.talk_held.connect(calls.set_talking_now)
+	panel.share_pressed.connect(_on_share_pressed)
+	screen_share.share_changed.connect(_refresh_share_ui)
+	screen_share.view_changed.connect(_refresh_share_ui)
+	screen_share.error_reported.connect(_chat.set_transfer_text)
+	_chat.share_view().stop_requested.connect(_stop_share)
+	_chat.share_view().fullscreen_requested.connect(_on_fullscreen_requested)
+	_picker.picked.connect(_on_share_target_picked)
 	_chat.request_accepted.connect(_on_accept_request)
 	_chat.back_requested.connect(_on_chat_back)
 	_chat.typing_changed.connect(client.send_typing)
@@ -313,8 +341,9 @@ func _apply_layout(width := -1.0) -> void:
 		_sidebar.visible = true
 		_chat_panel.visible = true
 	_chat.set_compact(_phone)
+	_chat.call_panel().set_compact(_phone)
 	# A window that fits the phone, also for the dialogs.
-	for d in [_dialog, _confirm, _customize, _settings, _friends_dialog]:
+	for d in [_dialog, _confirm, _customize, _settings, _friends_dialog, _picker]:
 		d.offset_top = _root.offset_top
 		d.fit(w)
 	_update_panel.offset_top = _root.offset_top
@@ -422,6 +451,12 @@ func _notification(what: int) -> void:
 func _input(event: InputEvent) -> void:
 	# The settings window listens for a new key while it is open.
 	if _settings != null and _settings.visible:
+		return
+	# The fullscreen view takes Escape for itself.
+	if _fullscreen != null and _fullscreen.visible and event is InputEventKey and event.keycode == KEY_ESCAPE:
+		return
+	# So does the window that asks what to share.
+	if _picker != null and _picker.visible and event is InputEventKey and event.keycode == KEY_ESCAPE:
 		return
 	if event is InputEventMouseButton:
 		if _ptt_mouse > 0 and event.button_index == _ptt_mouse and _mods_match(event):
@@ -885,6 +920,9 @@ func _update_call_panel() -> void:
 	panel.set_push_to_talk(calls.push_to_talk)
 	panel.set_talk_key(VoiceSettings.key_label(_ptt_key, _ptt_mouse, _ptt_ctrl, _ptt_shift, _ptt_alt))
 	panel.set_talking(calls.self_talking, calls.peer_talking)
+	if calls.state == CallManager.State.ACTIVE:
+		screen_share.peer_id = calls.peer_id
+	panel.set_share(_can_share(), screen_share.sharing)
 
 
 func _on_call_talking(peer_talking: bool, self_talking: bool) -> void:
@@ -892,8 +930,110 @@ func _on_call_talking(peer_talking: bool, self_talking: bool) -> void:
 
 
 func _on_call_ended(reason: String) -> void:
+	if _picker != null:
+		_picker.close_dialog()
+	screen_share.stop_all()
+	_chat.hide_screen()
 	_chat.call_panel().hide_panel()
+	_chat.call_panel().set_share(false, false)
 	_chat.set_transfer_text(reason)
+
+
+## True when the other app can show a screen during a call.
+func _peer_supports_screen() -> bool:
+	if calls.state != CallManager.State.ACTIVE or calls.peer_id == 0:
+		return false
+	var other: Dictionary = client.contacts.get(calls.peer_id, {})
+	return bool(other.get("screen", false))
+
+
+## True when both sides of the call can share a screen.
+func _can_share() -> bool:
+	return _peer_supports_screen() and ScreenShare.supported()
+
+
+## The Share button of the call bar. It starts or stops your own share.
+func _on_share_pressed() -> void:
+	if calls.state != CallManager.State.ACTIVE:
+		return
+	if screen_share.sharing:
+		screen_share.stop_sharing()
+		return
+	if not ScreenShare.supported():
+		var why := "This computer cannot share a screen."
+		if OS.get_name() != "Windows":
+			why += " Install grim, spectacle, maim or scrot."
+		_chat.set_transfer_text(why)
+		return
+	if not _peer_supports_screen():
+		_chat.set_transfer_text("The other app cannot show a screen. Both people need the new version.")
+		return
+	if OS.get_name() == "Windows":
+		# Windows shares one screen area or one window, so ask which one.
+		_open_share_picker()
+		return
+	screen_share.start(calls.peer_id)
+
+
+## Ask which screen or window to share. This app draws the list, so the
+## user sees the same thing in every version of Windows.
+func _open_share_picker() -> void:
+	var entries: Array = []
+	for i in DisplayServer.get_screen_count():
+		var size := DisplayServer.screen_get_size(i)
+		if size.x < 2 or size.y < 2:
+			continue
+		var at := DisplayServer.screen_get_position(i)
+		entries.append({
+			"id": "rect:%d,%d,%d,%d" % [at.x, at.y, size.x, size.y],
+			"section": "SCREENS",
+			"text": "Screen %d  ·  %d × %d" % [i + 1, size.x, size.y],
+		})
+	var own := DisplayServer.window_get_native_handle(DisplayServer.WINDOW_HANDLE)
+	for window in ScreenSource.list_windows(own):
+		var title := String(window.get("title", ""))
+		var name := String(window.get("process", ""))
+		entries.append({
+			"id": "window:%s" % window.get("handle", ""),
+			"section": "WINDOWS",
+			"text": "%s  ·  %s" % [title, name] if name != "" else title,
+		})
+	if entries.is_empty():
+		_chat.set_transfer_text("No screen or window can be shared.")
+		return
+	_picker.open(entries)
+
+
+func _on_share_target_picked(target: String) -> void:
+	screen_share.start(calls.peer_id, target)
+
+
+func _stop_share() -> void:
+	screen_share.stop_sharing()
+
+
+## The share panel, the strip, and the button follow the share state.
+func _refresh_share_ui() -> void:
+	_chat.call_panel().set_share(_can_share(), screen_share.sharing)
+	if screen_share.sharing:
+		_chat.show_own_share(screen_share.starting)
+		if _fullscreen != null:
+			_fullscreen.close()
+	elif screen_share.watching:
+		_chat.show_screen(calls.peer_name, screen_share.view_texture)
+		if _fullscreen != null and _fullscreen.visible:
+			_fullscreen.set_picture(screen_share.view_texture)
+	else:
+		_chat.hide_screen()
+		if _fullscreen != null:
+			_fullscreen.close()
+
+
+## The Fullscreen button of the share panel.
+func _on_fullscreen_requested() -> void:
+	if _fullscreen == null or screen_share.view_texture == null:
+		return
+	_fullscreen.open(calls.peer_name, screen_share.view_texture)
 
 
 func _on_conversation_updated(id: int) -> void:

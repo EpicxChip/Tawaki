@@ -20,6 +20,8 @@ const FRAME_MS := 20
 const SAMPLES := RATE * FRAME_MS / 1000
 const RING_TIMEOUT := 45.0
 const CAPTURE_BUS := "Tawaki Voice"
+## Android gives the microphone only after the user allows this permission.
+const MIC_PERMISSION := "android.permission.RECORD_AUDIO"
 ## A voice this loud counts as speaking. Quiet words still show the ring.
 const TALK_LEVEL := 0.006
 ## Keep the talking border this long after the last loud piece.
@@ -81,6 +83,31 @@ func _ready() -> void:
 	push_to_talk = voice.push_to_talk
 	noise_gate = voice.noise_gate
 	apply_devices()
+	# Android asks the user before an app may hear the microphone.
+	if OS.has_feature("android"):
+		get_tree().on_request_permissions_result.connect(_on_permissions_result)
+
+
+## The phone shows its question about the microphone. The call goes on, and
+## the microphone opens again when the user says yes.
+func _on_permissions_result(permission: String, granted: bool) -> void:
+	if permission != MIC_PERMISSION:
+		return
+	if not granted:
+		error_reported.emit("The phone blocks the microphone. Allow it for %s in the phone settings, then call again." % AppInfo.NAME)
+		return
+	if _mic != null and (state == State.ACTIVE or mic_testing):
+		_mic.stop()
+		_mic.play()
+
+
+## Ask for the microphone permission on Android, if the user has not said yes.
+func _ask_mic_permission() -> void:
+	if not OS.has_feature("android"):
+		return
+	if OS.get_granted_permissions().has(MIC_PERMISSION):
+		return
+	OS.request_permission(MIC_PERMISSION)
 
 
 ## Start a call to the open chat. Returns an error text, or "" on success.
@@ -267,6 +294,7 @@ func apply_devices() -> void:
 
 ## Open the microphone while the settings window shows the level.
 func start_mic_test() -> void:
+	_ask_mic_permission()
 	_ensure_bus()
 	# In a call the microphone already runs. The call reads it and shows the level.
 	if state != State.ACTIVE:
@@ -291,6 +319,7 @@ func _begin() -> void:
 	state = State.ACTIVE
 	_seconds = 0.0
 	_ring.stop()
+	_ask_mic_permission()
 	_start_audio()
 	_ring.connected_sound()
 	state_changed.emit()

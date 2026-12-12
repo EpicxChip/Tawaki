@@ -22,6 +22,8 @@ var _list: VBoxContainer
 var _scroll: ScrollContainer
 var _title: Label
 var _state: Label
+## Pushes the header buttons to the right. A phone gives the room to the name.
+var _head_spacer: Control
 var _accept: Button
 var _back: Button
 var _avatar: Avatar
@@ -50,6 +52,7 @@ var _peer_typing := false
 var _transfer: Label
 var _file_dialog: FileDialog
 var _call_panel: CallPanel
+var _share_view: ShareView
 var _banner: PanelContainer
 var _banner_label: Label
 var _search_bar: PanelContainer
@@ -82,6 +85,10 @@ func _init() -> void:
 	# also when no conversation is open.
 	_call_panel = CallPanel.new()
 	root.add_child(_call_panel)
+
+	# The screen share of the call sits above the chat, under the call bar.
+	_share_view = ShareView.new()
+	root.add_child(_share_view)
 
 	_body = VBoxContainer.new()
 	_body.add_theme_constant_override("separation", 0)
@@ -352,7 +359,8 @@ func _build_header() -> Control:
 	_state = Style.label("", 13, Style.MUTED)
 	_state.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	h.add_child(_state)
-	h.add_child(Style.spacer(true))
+	_head_spacer = Style.spacer(true)
+	h.add_child(_head_spacer)
 
 	# Only a new person's chat shows this button.
 	_accept = Style.primary_button("Accept")
@@ -782,11 +790,40 @@ func call_panel() -> CallPanel:
 	return _call_panel
 
 
+## The panel that shows the screen of the other person, or your own share.
+func share_view() -> ShareView:
+	return _share_view
+
+
+func show_screen(person: String, tex: Texture2D) -> void:
+	_share_view.show_screen(person, tex)
+
+
+
+func show_own_share(starting := false) -> void:
+	_share_view.show_own(starting)
+
+
+func hide_screen() -> void:
+	_share_view.hide_view()
+
+
 ## A verified friend shows a mark in the header.
-## On a phone the header shows the Back button.
+## On a phone the header shows the Back button. The status text hides, and a
+## long name gets short dots, so the buttons stay on the screen.
 func set_compact(value: bool) -> void:
 	if _back != null:
 		_back.visible = value
+	if _share_view != null:
+		_share_view.set_compact(value)
+	if _state != null:
+		_state.visible = not value
+	if _title != null:
+		_title.clip_text = value
+		_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS if value else TextServer.OVERRUN_NO_TRIMMING
+		_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL if value else Control.SIZE_FILL
+	if _head_spacer != null:
+		_head_spacer.size_flags_horizontal = Control.SIZE_FILL if value else Control.SIZE_EXPAND_FILL
 
 
 func set_friend(value: bool) -> void:
