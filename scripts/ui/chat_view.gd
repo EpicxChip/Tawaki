@@ -799,12 +799,20 @@ func show_screen(person: String, tex: Texture2D) -> void:
 	_share_view.show_screen(person, tex)
 
 
-
 func show_own_share(starting := false) -> void:
 	_share_view.show_own(starting)
 
 
+func hide_own_share() -> void:
+	_share_view.hide_own()
+
+
 func hide_screen() -> void:
+	_share_view.hide_screen()
+
+
+## Hide your own strip and the other picture, at the end of a call.
+func hide_share() -> void:
 	_share_view.hide_view()
 
 

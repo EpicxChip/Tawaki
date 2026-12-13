@@ -269,6 +269,7 @@ func _connect_signals() -> void:
 	panel.share_pressed.connect(_on_share_pressed)
 	screen_share.share_changed.connect(_refresh_share_ui)
 	screen_share.view_changed.connect(_refresh_share_ui)
+	screen_share.preview_changed.connect(_on_share_preview)
 	screen_share.error_reported.connect(_chat.set_transfer_text)
 	_chat.share_view().stop_requested.connect(_stop_share)
 	_chat.share_view().fullscreen_requested.connect(_on_fullscreen_requested)
@@ -933,7 +934,7 @@ func _on_call_ended(reason: String) -> void:
 	if _picker != null:
 		_picker.close_dialog()
 	screen_share.stop_all()
-	_chat.hide_screen()
+	_chat.hide_share()
 	_chat.call_panel().hide_panel()
 	_chat.call_panel().set_share(false, false)
 	_chat.set_transfer_text(reason)
@@ -1012,14 +1013,16 @@ func _stop_share() -> void:
 	screen_share.stop_sharing()
 
 
-## The share panel, the strip, and the button follow the share state.
+## The share panel, the strip, and the button follow the share state. Your
+## own strip and the picture of the other person show together.
 func _refresh_share_ui() -> void:
 	_chat.call_panel().set_share(_can_share(), screen_share.sharing)
 	if screen_share.sharing:
 		_chat.show_own_share(screen_share.starting)
-		if _fullscreen != null:
-			_fullscreen.close()
-	elif screen_share.watching:
+		_chat.share_view().set_preview(screen_share.preview_texture)
+	else:
+		_chat.hide_own_share()
+	if screen_share.watching:
 		_chat.show_screen(calls.peer_name, screen_share.view_texture)
 		if _fullscreen != null and _fullscreen.visible:
 			_fullscreen.set_picture(screen_share.view_texture)
@@ -1027,6 +1030,12 @@ func _refresh_share_ui() -> void:
 		_chat.hide_screen()
 		if _fullscreen != null:
 			_fullscreen.close()
+
+
+## The small picture of your own share.
+func _on_share_preview() -> void:
+	if screen_share.sharing:
+		_chat.share_view().set_preview(screen_share.preview_texture)
 
 
 ## The Fullscreen button of the share panel.

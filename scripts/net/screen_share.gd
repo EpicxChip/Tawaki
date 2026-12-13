@@ -12,6 +12,8 @@ extends Node
 signal share_changed
 ## The other person's picture changed, or the share started or stopped.
 signal view_changed
+## The small preview of what this app sends changed.
+signal preview_changed
 signal error_reported(text: String)
 
 ## One piece fits one network packet.
@@ -27,6 +29,10 @@ const START_TIMEOUT := 12.0
 ## The Windows helper needs a few seconds to start. When it gives nothing in
 ## this time, Godot takes the picture itself.
 const FALLBACK_TIME := 10.0
+## The preview in the window changes slowly, and only while the window is in
+## front. It costs no network.
+const PREVIEW_EVERY := 0.5
+const PREVIEW_WIDTH := 320
 
 ## The person in the call. Frames from anybody else are ignored.
 var peer_id := 0
@@ -36,6 +42,8 @@ var sharing := false
 var starting := false
 var watching := false
 var view_texture: Texture2D = null
+## A small picture of what this app sends, for the window.
+var preview_texture: Texture2D = null
 
 var _source: ScreenSource
 var _clock := 0.0
@@ -50,6 +58,9 @@ var _announced := false
 ## The pieces of the newest frame. Empty slots are pieces still on the way.
 var _parts: Array = []
 var _got := 0
+## The newest picture this app sent, for the preview.
+var _preview_data := PackedByteArray()
+var _preview_clock := 0.0
 
 
 ## True when this computer can share a screen.
@@ -98,6 +109,8 @@ func _process(delta: float) -> void:
 			_rpc_share_start.rpc_id(peer_id, ScreenSource.MAX_WIDTH, 0)
 		share_changed.emit()
 	_send(data)
+	_preview_data = data
+	_tick_preview(delta)
 
 
 ## Start sharing to the person in the call. The target says what to share on
@@ -118,6 +131,9 @@ func start(peer: int, target := "") -> void:
 	_send_frame = 0
 	_parts.clear()
 	_got = 0
+	_preview_data = PackedByteArray()
+	_preview_clock = 0.0
+	preview_texture = null
 	sharing = true
 	starting = true
 	_announced = false
@@ -138,6 +154,9 @@ func stop_sharing(tell_peer := true) -> void:
 	if _source != null:
 		_source.stop()
 		_source = null
+	_preview_data = PackedByteArray()
+	_preview_clock = 0.0
+	preview_texture = null
 	share_changed.emit()
 
 
@@ -165,6 +184,34 @@ func _fail(text: String) -> void:
 
 
 # --- Sending ---------------------------------------------------------------
+
+
+## Make the small picture of what this app sends, now and then, and only
+## while the window is in front.
+func _tick_preview(delta: float) -> void:
+	if _preview_data.is_empty():
+		return
+	_preview_clock -= delta
+	if _preview_clock > 0.0:
+		return
+	_preview_clock = PREVIEW_EVERY
+	var window := get_window()
+	if window != null and not window.has_focus():
+		return
+	_make_preview()
+
+
+## Decode the newest picture into a small texture for the window.
+func _make_preview() -> void:
+	var img := Image.new()
+	if img.load_jpg_from_buffer(_preview_data) != OK:
+		return
+	var w := img.get_width()
+	if w > PREVIEW_WIDTH:
+		var h := int(round(float(img.get_height()) * float(PREVIEW_WIDTH) / float(w)))
+		img.resize(PREVIEW_WIDTH, maxi(1, h), Image.INTERPOLATE_BILINEAR)
+	preview_texture = ImageTexture.create_from_image(img)
+	preview_changed.emit()
 
 
 func _send(data: PackedByteArray) -> void:
