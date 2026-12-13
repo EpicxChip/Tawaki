@@ -10,6 +10,11 @@
 #   -Parent 1234        stop when this process (the app) is gone
 #   -Target rect:0,0,1920,1080     share that part of the screen
 #   -Target window:123456          share that window
+#
+# A window in front of the others is copied from the screen, so pictures that
+# the graphics card draws (a game, a video) come out right. A window behind
+# another is copied by the window itself. The mouse pointer is drawn on the
+# picture, so the other person sees what is pointed at.
 
 param(
     [string]$Dir = "",
@@ -47,6 +52,32 @@ public static class TawakiScreen
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CURSORINFO
+    {
+        public int Size;
+        public int Flags;
+        public IntPtr Cursor;
+        public POINT Position;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ICONINFO
+    {
+        public bool Icon;
+        public int XHotspot;
+        public int YHotspot;
+        public IntPtr Mask;
+        public IntPtr Color;
+    }
+
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr data);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr window);
@@ -67,8 +98,22 @@ public static class TawakiScreen
         IntPtr src, int sx, int sy, int sw, int sh, int rop);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool MoveFileEx(string oldPath, string newPath, int flags);
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    private static extern int DwmGetRect(IntPtr window, int attribute, out RECT rect, int size);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CURSORINFO info);
+    [DllImport("user32.dll")] private static extern bool GetIconInfo(IntPtr cursor, out ICONINFO info);
+    [DllImport("user32.dll")] private static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon,
+        int width, int height, int step, IntPtr brush, int flags);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr handle);
 
     private const int SRCCOPY = 0x00CC0020;
+    private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    private const int CURSOR_SHOWING = 1;
+    private const int DI_NORMAL = 3;
+    private const int SM_CXCURSOR = 13;
+    private const int SM_CYCURSOR = 14;
     private const int HALFTONE = 4;
     private const int MOVEFILE_REPLACE = 1;
     private const int MOVEFILE_WRITE = 8;
@@ -226,6 +271,7 @@ public static class TawakiScreen
                     }
                     finally { canvas.ReleaseHdc(dc); }
                 }
+                DrawPointer(image, x, y, width, height);
                 return ToJpeg(image, jpeg, options);
             }
         }
@@ -235,55 +281,166 @@ public static class TawakiScreen
     private static byte[] CaptureWindow(IntPtr window, int maxWidth, ImageCodecInfo jpeg, EncoderParameters options)
     {
         RECT area;
-        if (!GetWindowRect(window, out area)) { throw new Exception("Windows did not give the window size."); }
+        if (!VisibleRect(window, out area)) { throw new Exception("Windows did not give the window size."); }
         int width = Math.Max(2, area.Right - area.Left);
         int height = Math.Max(2, area.Bottom - area.Top);
         int smallWidth = Math.Min(width, maxWidth);
         int smallHeight = Math.Max(2, (int)Math.Round((double)height * smallWidth / width));
-        using (Bitmap full = new Bitmap(width, height, PixelFormat.Format24bppRgb))
+        bool minimized = IsIconic(window);
+        // A window in front of the others can be copied from the screen. That
+        // copy has the pictures of the graphics card, and the pointer. A copy
+        // of the window itself is often black for those windows.
+        bool fromScreen = !minimized && GetForegroundWindow() == window;
+        bool printed = false;
+        using (Bitmap small = new Bitmap(smallWidth, smallHeight, PixelFormat.Format24bppRgb))
         {
-            bool printed;
-            using (Graphics canvas = Graphics.FromImage(full))
+            using (Graphics canvas = Graphics.FromImage(small))
             {
-                IntPtr dc = canvas.GetHdc();
-                try { printed = PrintWindow(window, dc, 2); }
-                finally { canvas.ReleaseHdc(dc); }
-            }
-            using (Bitmap small = new Bitmap(smallWidth, smallHeight, PixelFormat.Format24bppRgb))
-            {
-                using (Graphics canvas = Graphics.FromImage(small))
+                canvas.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                if (!fromScreen)
                 {
-                    if (printed)
+                    RECT whole;
+                    if (!GetWindowRect(window, out whole)) { throw new Exception("Windows did not give the window size."); }
+                    int fullWidth = Math.Max(2, whole.Right - whole.Left);
+                    int fullHeight = Math.Max(2, whole.Bottom - whole.Top);
+                    using (Bitmap full = new Bitmap(fullWidth, fullHeight, PixelFormat.Format24bppRgb))
                     {
-                        canvas.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
-                        canvas.DrawImage(full, 0, 0, smallWidth, smallHeight);
-                    }
-                    else
-                    {
-                        // Some windows do not draw themselves for a copy.
-                        // Take what is on the screen at their place.
-                        IntPtr screen = GetDC(IntPtr.Zero);
-                        if (screen == IntPtr.Zero) { throw new Exception("Windows did not give the screen."); }
-                        try
+                        using (Graphics copy = Graphics.FromImage(full))
                         {
-                            IntPtr dc = canvas.GetHdc();
-                            try
+                            IntPtr dc = copy.GetHdc();
+                            try { printed = PrintWindow(window, dc, 2); }
+                            finally { copy.ReleaseHdc(dc); }
+                            if (!printed)
                             {
-                                SetStretchBltMode(dc, HALFTONE);
-                                SetBrushOrgEx(dc, 0, 0, IntPtr.Zero);
-                                if (!StretchBlt(dc, 0, 0, smallWidth, smallHeight, screen,
-                                    area.Left, area.Top, width, height, SRCCOPY))
-                                {
-                                    throw new Exception("Windows did not copy the window.");
-                                }
+                                // Some windows only draw for the old call.
+                                IntPtr again = copy.GetHdc();
+                                try { printed = PrintWindow(window, again, 0); }
+                                finally { copy.ReleaseHdc(again); }
                             }
-                            finally { canvas.ReleaseHdc(dc); }
                         }
-                        finally { ReleaseDC(IntPtr.Zero, screen); }
+                        // A window on the graphics card can answer with a black
+                        // picture, so look at the picture before using it.
+                        if (printed && !IsBlank(full))
+                        {
+                            canvas.DrawImage(full, 0, 0, smallWidth, smallHeight);
+                        }
+                        else
+                        {
+                            printed = false;
+                        }
                     }
                 }
-                return ToJpeg(small, jpeg, options);
+                if (!printed && !minimized)
+                {
+                    // The window draws nothing for a copy, or it is covered.
+                    // Take what is on the screen at its place.
+                    CopyScreen(canvas, area.Left, area.Top, width, height, smallWidth, smallHeight);
+                }
             }
+            if (!minimized && (fromScreen || !printed))
+            {
+                // The pointer is part of a screen picture, not of a window copy.
+                DrawPointer(small, area.Left, area.Top, width, height);
+            }
+            return ToJpeg(small, jpeg, options);
+        }
+    }
+
+    /// The part of the window that the user sees, without the invisible border.
+    private static bool VisibleRect(IntPtr window, out RECT rect)
+    {
+        rect = new RECT();
+        try
+        {
+            if (DwmGetRect(window, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT))) == 0)
+            {
+                if (rect.Right > rect.Left && rect.Bottom > rect.Top) { return true; }
+            }
+        }
+        catch (Exception) { }
+        return GetWindowRect(window, out rect);
+    }
+
+    /// True when every tested spot is black, as a graphics-card window gives
+    /// when it has nothing to draw for a copy.
+    private static bool IsBlank(Bitmap image)
+    {
+        // The middle of the window. The frame and the title bar can still
+        // hold a color when the picture inside is black.
+        int left = Math.Min(image.Width - 1, image.Width / 10);
+        int top = Math.Min(image.Height - 1, image.Height / 10);
+        int right = image.Width - left;
+        int bottom = image.Height - top;
+        int stepX = Math.Max(1, (right - left) / 14);
+        int stepY = Math.Max(1, (bottom - top) / 9);
+        for (int y = top; y < bottom; y += stepY)
+        {
+            for (int x = left; x < right; x += stepX)
+            {
+                Color spot = image.GetPixel(x, y);
+                if (spot.R > 8 || spot.G > 8 || spot.B > 8) { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// Copy a part of the screen into the picture.
+    private static void CopyScreen(Graphics canvas, int x, int y, int width, int height,
+        int smallWidth, int smallHeight)
+    {
+        IntPtr screen = GetDC(IntPtr.Zero);
+        if (screen == IntPtr.Zero) { throw new Exception("Windows did not give the screen."); }
+        try
+        {
+            IntPtr dc = canvas.GetHdc();
+            try
+            {
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, IntPtr.Zero);
+                if (!StretchBlt(dc, 0, 0, smallWidth, smallHeight, screen, x, y, width, height, SRCCOPY))
+                {
+                    throw new Exception("Windows did not copy the screen.");
+                }
+            }
+            finally { canvas.ReleaseHdc(dc); }
+        }
+        finally { ReleaseDC(IntPtr.Zero, screen); }
+    }
+
+    /// Draw the mouse pointer on the picture, when it is over the shared area.
+    private static void DrawPointer(Bitmap image, int originX, int originY, int width, int height)
+    {
+        CURSORINFO info = new CURSORINFO();
+        info.Size = Marshal.SizeOf(typeof(CURSORINFO));
+        if (!GetCursorInfo(ref info) || info.Cursor == IntPtr.Zero) { return; }
+        if ((info.Flags & CURSOR_SHOWING) == 0) { return; }
+        int x = info.Position.X - originX;
+        int y = info.Position.Y - originY;
+        if (x < 0 || y < 0 || x >= width || y >= height) { return; }
+        ICONINFO icon;
+        if (!GetIconInfo(info.Cursor, out icon)) { return; }
+        try
+        {
+            double scale = (double)image.Width / Math.Max(1, width);
+            int baseX = GetSystemMetrics(SM_CXCURSOR);
+            int baseY = GetSystemMetrics(SM_CYCURSOR);
+            if (baseX <= 0) { baseX = 32; }
+            if (baseY <= 0) { baseY = 32; }
+            int sizeX = Math.Max(4, (int)Math.Round(baseX * scale));
+            int sizeY = Math.Max(4, (int)Math.Round(baseY * scale));
+            int atX = (int)Math.Round(x * scale) - (int)Math.Round(icon.XHotspot * scale);
+            int atY = (int)Math.Round(y * scale) - (int)Math.Round(icon.YHotspot * scale);
+            using (Graphics canvas = Graphics.FromImage(image))
+            {
+                IntPtr dc = canvas.GetHdc();
+                try { DrawIconEx(dc, atX, atY, info.Cursor, sizeX, sizeY, 0, IntPtr.Zero, DI_NORMAL); }
+                finally { canvas.ReleaseHdc(dc); }
+            }
+        }
+        finally
+        {
+            if (icon.Mask != IntPtr.Zero) { DeleteObject(icon.Mask); }
+            if (icon.Color != IntPtr.Zero) { DeleteObject(icon.Color); }
         }
     }
 
