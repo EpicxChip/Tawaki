@@ -377,6 +377,8 @@ func _on_friends_changed() -> void:
 
 
 func _open_dialog() -> void:
+	# The router may need a moment. The window shows the local address now.
+	client.ask_public_address()
 	_dialog.open(client.last_port, client.status_text(), client.is_linked(), client.last_ip)
 	_dialog.set_local_addresses(_address_text())
 	_dialog.set_recents(client.history.recent)
@@ -414,6 +416,7 @@ func _on_host_requested(port: int) -> void:
 	_dialog.set_status("Listening on UDP port %d. Other apps on your network can find you." % port)
 	_dialog.set_online(true)
 	_dialog.set_local_addresses(_address_text())
+	client.ask_public_address()
 	_sidebar.set_identity(client.display_name, client.short_status(), client.my_avatar_tex, client.my_color)
 
 

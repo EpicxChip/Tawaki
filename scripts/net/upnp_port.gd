@@ -63,7 +63,9 @@ func _stop_thread() -> void:
 func _work() -> void:
 	var upnp := UPNP.new()
 	var result := {"ok": false, "text": "", "address": ""}
-	if upnp.discover(3000) != UPNP.UPNP_RESULT_SUCCESS:
+	# The router answers in a moment on a local network. The wait is per
+	# network interface, so a short one keeps the connect window quick.
+	if upnp.discover(1000) != UPNP.UPNP_RESULT_SUCCESS:
 		result["text"] = "The router did not answer the UPnP request."
 	elif upnp.get_gateway() == null or not upnp.get_gateway().is_valid_gateway():
 		result["text"] = "The router has UPnP turned off."

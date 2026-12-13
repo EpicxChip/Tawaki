@@ -113,8 +113,9 @@ func _ready() -> void:
 		user_id = Crypto.new().generate_random_bytes(16).hex_encode()
 		_save_settings()
 	_load_my_avatar()
-	_prune_media()
-	load_saved_conversations()
+	# The window comes first. These jobs only change the list of chats, so
+	# they run after the first picture.
+	call_deferred("_defer_start")
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
@@ -134,6 +135,22 @@ func _ready() -> void:
 	add_child(_auto_timer)
 
 
+## Work that the first picture does not need: old pictures and saved chats.
+func _defer_start() -> void:
+	_prune_media()
+	load_saved_conversations()
+	contacts_changed.emit()
+
+
+## Ask the router to open the port and say the public address. The connect
+## window calls this, so a start without that window does no router work.
+## The answer arrives with `finished`, in the background.
+func ask_public_address() -> void:
+	if mode != Mode.HOSTING or port <= 0:
+		return
+	upnp.open(port)
+
+
 ## Waits for one peer on the port. The app calls this on start, so nobody
 ## has to press a button first. If the port is busy, it tries the next ones.
 func start_host(p_port: int) -> String:
@@ -149,8 +166,6 @@ func start_host(p_port: int) -> String:
 			continue
 		multiplayer.multiplayer_peer = peer
 		mode = Mode.HOSTING
-		# Ask the router to open this port for friends on the internet.
-		upnp.open(try_port)
 		port = try_port
 		_save_settings()
 		status_changed.emit()
