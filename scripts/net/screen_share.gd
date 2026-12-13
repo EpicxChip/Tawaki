@@ -40,6 +40,10 @@ var view_texture: Texture2D = null
 var _source: ScreenSource
 var _clock := 0.0
 var _wait := 0.0
+## The number of the newest picture this app sent. It is separate from the
+## incoming pictures, so a long share never blocks what the other app sends.
+var _send_frame := 0
+## The number of the newest picture from the other app.
 var _frame := 0
 ## True after the other app got the share start and shows the panel.
 var _announced := false
@@ -111,7 +115,7 @@ func start(peer: int, target := "") -> void:
 		_source = null
 		error_reported.emit(err)
 		return
-	_frame = 0
+	_send_frame = 0
 	_parts.clear()
 	_got = 0
 	sharing = true
@@ -150,6 +154,7 @@ func clear_view() -> void:
 	view_texture = null
 	_parts.clear()
 	_got = 0
+	_frame = 0
 	if had:
 		view_changed.emit()
 
@@ -169,13 +174,13 @@ func _send(data: PackedByteArray) -> void:
 		return
 	if data.is_empty() or data.size() > MAX_FRAME:
 		return
-	_frame += 1
+	_send_frame += 1
 	var count := maxi(1, ceili(float(data.size()) / PIECE))
 	if count > MAX_PARTS:
 		return
 	for i in count:
 		var piece := data.slice(i * PIECE, mini((i + 1) * PIECE, data.size()))
-		_rpc_share_frame.rpc_id(peer_id, _frame, i, count, piece)
+		_rpc_share_frame.rpc_id(peer_id, _send_frame, i, count, piece)
 
 
 # --- Calls from the other app ---------------------------------------------
@@ -185,6 +190,15 @@ func _send(data: PackedByteArray) -> void:
 func _rpc_share_start(_width: int, _height: int) -> void:
 	if peer_id == 0 or multiplayer.get_remote_sender_id() != peer_id:
 		return
+	_begin_view()
+
+
+## The other app began to share. Take its pictures from the first one, also
+## when an older share left its numbers behind.
+func _begin_view() -> void:
+	_frame = 0
+	_parts.clear()
+	_got = 0
 	watching = true
 	view_changed.emit()
 
